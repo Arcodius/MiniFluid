@@ -5,10 +5,6 @@
 MiniFluid is an interactive smoke simulator written in C++ and CUDA. It solves the incompressible Euler equations on a 3D grid with about 3.1 million cells (128 × 192 × 128), and it renders the smoke with lighting and shadows, all on the GPU, at interactive frame rates.
 
 <p align="center">
-  <img src="doc/smoke-plume.png" alt="Buoyant smoke plume with self-shadowing and a shadow cast on the floor" width="480">
-</p>
-
-<p align="center">
   <img src="doc/smoke-scenes.png" alt="The four built-in scenes" width="960"><br>
   <em>Built-in scenes: buoyant plume, colliding jets, smoke rings, wandering source</em>
 </p>
@@ -57,22 +53,43 @@ All timings are on an NVIDIA RTX 3070 with the 128 × 192 × 128 grid and a 768 
 
 ### Simulation cost per step
 
+Buoyant plume scene, running in the app: rendering capped at 60 FPS, simulation unthrottled (about 64 steps/s), 10 s recording (635 steps). Times are CUDA-event averages per step:
+
 | Stage | GPU time (ms) |
 | --- | --- |
-| Velocity + scalar advection | _TBD_ |
-| Forces (buoyancy, vorticity) | _TBD_ |
-| Pressure solve (2 V-cycles) | _TBD_ |
-| Divergence, projection, boundaries | _TBD_ |
-| **Total per step** | _TBD_ |
+| Velocity + scalar advection | 2.38 (velocity 0.99 + scalars 1.39) |
+| Emitters | 0.33 |
+| Forces (buoyancy, vorticity) | 1.22 |
+| Pressure solve (2 V-cycles) | 4.13 |
+| Divergence, projection, boundaries | 0.70 (0.12 + 0.44 + 0.14) |
+| **Total per step** | **8.76** |
+
+- The pressure solve takes 47% of the step and advection takes 27%.
+- Not included: the diagnostic reductions (0.95 ms). They only run when the profiler samples a step, which was every frame in this recording.
+- A headless run without rendering gives 8.4–8.6 ms/step wall-clock, with each stage within about 3% of the in-app numbers. Rendering in the same frame therefore barely inflates these timings.
 
 ### CPU vs. GPU
 
 | Grid | CPU 3D solver (ms/step) | CUDA solver (ms/step) | Speedup |
 | --- | --- | --- | --- |
-| 64 × 96 × 64 | _TBD_ | _TBD_ | _TBD_ |
-| 128 × 192 × 128 | _TBD_ | _TBD_ | _TBD_ |
+| 64 × 96 × 64 | 316 | 2.18 | ~145× |
+| 128 × 192 × 128 | ~3,270 (2,490–4,510 per step) | 8.5 | ~385× |
 
-*(Figure TBD: step time vs. grid size, CPU vs. GPU)*
+**How these were measured**
+
+- **CPU:** the `cpu_baseline` branch's `FluidSolver3D`, built in Release (`/O2`), single-threaded, on an Intel i7-11700F. The value is the mean of 3 runs after warm-up. At 128 × 192 × 128 single steps vary widely; most of the variance is in the memory-bound Jacobi solve.
+- **CUDA:** headless back-to-back steps of the Buoyant plume scene after a 600-step warm-up, timed wall-clock with one synchronize at the end.
+
+**Caveat: the two solvers do different work.** The CPU baseline uses forward-Euler semi-Lagrangian advection, no buoyancy or vorticity, density only, no obstacle, and 100 cold-started Jacobi iterations. The CUDA solver adds RK2 backtracing, MacCormack advection of two scalars, forces, a solid sphere and a warm-started multigrid solve. The speedup therefore compares the two implementations as they stand, not the same algorithm. One stage does identical work on both sides: the divergence takes 13–16 ms on the CPU and 0.12 ms on the GPU, about 120×.
+
+<p align="center">
+  <img src="doc/scaling-cpu-gpu.png" alt="Step time vs. grid size for CPU and CUDA, and CUDA speedup per grid size" width="900">
+</p>
+
+- **Small grids (≲ 0.4 M cells):** the GPU is latency-bound. At 32 × 48 × 32, 1.1 ms of the 1.3 ms step is the multigrid solve, which is many small kernel launches.
+- **From about 1 M cells upward:** CUDA step time grows linearly, at about 2.6–2.7 ns per cell.
+- **Speedup:** it grows from 32× to about 400× and then levels off once the GPU is saturated.
+- **Real-time limit:** the largest grid that still fits the 60 steps/s budget is about 160 × 240 × 160 (6.1 M cells, 16.0 ms/step).
 
 ### Rendering: effect of TAAU render scale
 
@@ -85,7 +102,21 @@ Paused simulation, ray-march step of 1 cell, 10 s average. Measured before inter
 | 1/3 | 0.66 | 542 | 331 |
 | 1/4 | 0.60 | 565 | 330 |
 
-*(Figure TBD: image quality at each render scale, compared with native)*
+<p align="center">
+  <img src="doc/taau-quality.png" alt="The same frame rendered at render scales 1/1 to 1/4, with zoomed crops and PSNR/SSIM against native" width="900">
+</p>
+
+**Image quality against native, static case.** Each image was taken after 300 pre-rolled steps, with the scene paused and the camera still, after about 4 s of TAAU accumulation. Metrics are computed against the native 1/1 image:
+
+| Render scale | PSNR, full frame (dB) | SSIM, full frame | PSNR, smoke crop (dB) | SSIM, smoke crop |
+| --- | --- | --- | --- | --- |
+| 1/2 | 58.0 | 0.9995 | 52.6 | 0.999 |
+| 1/3 | 50.7 | 0.998 | 45.1 | 0.996 |
+| 1/4 | 46.7 | 0.996 | 42.8 | 0.992 |
+
+- These numbers are the best case for TAAU: with nothing moving, history accumulates without limit.
+- The visible loss at 1/3 and 1/4 is blockiness along the sphere's silhouette. The smoke itself is low-frequency and survives well.
+- Quality during camera or fluid motion has not been measured yet.
 
 ### Rendering: host readback vs. CUDA–D3D11 interop
 
@@ -169,8 +200,7 @@ src/
 
 ## Next Steps
 
-- Benchmark the CPU solver against the CUDA solver and fill in the speedup table.
-- Run a scaling study over grid sizes and compare the cost of multigrid with Jacobi iteration.
+- Compare multigrid with Jacobi iteration on the same right-hand side (residual vs. cost).
 - Skip empty space during ray marching.
 
 ## References
