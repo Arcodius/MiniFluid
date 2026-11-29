@@ -1,0 +1,12 @@
+
+RESULT grid=128x192x128 cells=3145728 ms_per_step=2931.25 min=2488.52 max=4443.04 steps=10
+DIV before_max=134.1 before_rms=0.6135 after_max=0.3794 after_rms=0.00684
+STAGE advectVelocity(dt) 1381.857
+STAGE addVelocitySource(1.0f) 0.298
+STAGE addDensitySource(1.0f) 0.000
+STAGE addForces(dt) 0.000
+STAGE enforceBoundaryVelocity() 0.405
+STAGE computeDivergence() 12.948
+STAGE solvePressure(dt, 100) 1089.780
+STAGE applyPressureGradient(dt) 22.429
+STAGE advectDensity(dt) 423.514

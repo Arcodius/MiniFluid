@@ -49,7 +49,7 @@ CUDA C++17, C++20, CMake, SDL3 (window and input), Dear ImGui (in-app profiler),
 
 ## Results (preliminary)
 
-All timings are on an NVIDIA RTX 3070 with the 128 × 192 × 128 grid and a 768 × 768 output, unless noted otherwise.
+All timings are on an NVIDIA RTX 3070 with the 128 × 192 × 128 grid and a 768 × 768 output, unless noted otherwise. The benchmark harnesses, scripts and raw data are in [`experiment/`](experiment/README.md).
 
 ### Simulation cost per step
 
@@ -90,6 +90,25 @@ Buoyant plume scene, running in the app: rendering capped at 60 FPS, simulation 
 - **From about 1 M cells upward:** CUDA step time grows linearly, at about 2.6–2.7 ns per cell.
 - **Speedup:** it grows from 32× to about 400× and then levels off once the GPU is saturated.
 - **Real-time limit:** the largest grid that still fits the 60 steps/s budget is about 160 × 240 × 160 (6.1 M cells, 16.0 ms/step).
+
+### Pressure solver: multigrid vs. single-level relaxation
+
+All methods solve the same Poisson system on the GPU: the right-hand side of one real step of the plume at 128 × 192 × 128 (after 600 steps). They share the same boundary conditions and solids, and start from the same warm-start pressure as the app. Times are CUDA-event GPU time; the residual is measured outside the timed region.
+
+<p align="center">
+  <img src="doc/pressure-convergence.png" alt="Relative residual vs. GPU time for multigrid, red-black SOR, red-black Gauss-Seidel and Jacobi" width="760">
+</p>
+
+| Method | GPU time to reach the residual of 2 V-cycles (2.7e-3) | Cold start, GPU time to 1e-4 |
+| --- | --- | --- |
+| **Multigrid V(2,2), 6 levels** | **4.3 ms** (2 cycles) | **12.6 ms** (6 cycles) |
+| Red-black SOR, ω = 1.9 | 17.6 ms (~63 sweeps), 4.1× slower | 147 ms |
+| Red-black Gauss–Seidel | 49.9 ms (~187 sweeps), 11.7× slower | 1,347 ms |
+| Jacobi | 55.7 ms (~326 sweeps), 13× slower | not reached in 1 s (6,000 sweeps) |
+
+- The relaxation methods damp only short-wavelength error. They plateau on the long-wavelength part that the coarse levels remove.
+- Sweep counts are approximate (±15%), because the residual was sampled at geometrically spaced iterations.
+- Multigrid levels off at about 1e-6, the float32 limit.
 
 ### Rendering: effect of TAAU render scale
 
@@ -196,12 +215,8 @@ src/
 └── cuda/
     ├── cuda_fluid_solver.* # CUDA simulation and multigrid pressure solve
     └── cuda_renderer.*     # Light volume, ray marching, TAAU
+experiment/                 # Benchmark harnesses, run scripts, raw results
 ```
-
-## Next Steps
-
-- Compare multigrid with Jacobi iteration on the same right-hand side (residual vs. cost).
-- Skip empty space during ray marching.
 
 ## References
 

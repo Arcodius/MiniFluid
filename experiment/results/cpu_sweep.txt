@@ -1,0 +1,91 @@
+﻿=== 32 warm=20
+
+RESULT grid=32x48x32 cells=49152 ms_per_step=42.17 min=41.46 max=43.87 steps=20
+DIV before_max=22.26 before_rms=0.9201 after_max=0.07487 after_rms=0.01375
+STAGE advectVelocity(dt) 22.616
+STAGE addVelocitySource(1.0f) 0.017
+STAGE addDensitySource(1.0f) 0.000
+STAGE addForces(dt) 0.000
+STAGE enforceBoundaryVelocity() 0.007
+STAGE computeDivergence() 0.165
+STAGE solvePressure(dt, 100) 11.519
+STAGE applyPressureGradient(dt) 0.211
+STAGE advectDensity(dt) 7.632
+=== 64 warm=10
+
+RESULT grid=64x96x64 cells=393216 ms_per_step=310.35 min=306.69 max=317.12 steps=10
+DIV before_max=55.94 before_rms=0.77 after_max=0.1679 after_rms=0.008611
+STAGE advectVelocity(dt) 165.313
+STAGE addVelocitySource(1.0f) 0.063
+STAGE addDensitySource(1.0f) 0.000
+STAGE addForces(dt) 0.000
+STAGE enforceBoundaryVelocity() 0.082
+STAGE computeDivergence() 1.295
+STAGE solvePressure(dt, 100) 90.740
+STAGE applyPressureGradient(dt) 1.706
+STAGE advectDensity(dt) 51.140
+=== 96 warm=5
+
+RESULT grid=96x144x96 cells=1327104 ms_per_step=1041.00 min=1031.59 max=1071.92 steps=5
+DIV before_max=88.01 before_rms=0.6713 after_max=0.2162 after_rms=0.005541
+STAGE advectVelocity(dt) 547.430
+STAGE addVelocitySource(1.0f) 0.143
+STAGE addDensitySource(1.0f) 0.000
+STAGE addForces(dt) 0.000
+STAGE enforceBoundaryVelocity() 0.144
+STAGE computeDivergence() 4.477
+STAGE solvePressure(dt, 100) 311.602
+STAGE applyPressureGradient(dt) 5.729
+STAGE advectDensity(dt) 171.460
+=== 128 warm=5
+
+RESULT grid=128x192x128 cells=3145728 ms_per_step=3385.05 min=2491.82 max=4513.86 steps=5
+DIV before_max=130.7 before_rms=0.6061 after_max=0.32 after_rms=0.00531
+STAGE advectVelocity(dt) 1466.171
+STAGE addVelocitySource(1.0f) 0.287
+STAGE addDensitySource(1.0f) 0.000
+STAGE addForces(dt) 0.000
+STAGE enforceBoundaryVelocity() 0.418
+STAGE computeDivergence() 15.619
+STAGE solvePressure(dt, 100) 1435.481
+STAGE applyPressureGradient(dt) 32.086
+STAGE advectDensity(dt) 434.963
+=== 160 warm=3
+
+RESULT grid=160x240x160 cells=6144000 ms_per_step=7380.47 min=6970.16 max=7750.76 steps=3
+DIV before_max=149.8 before_rms=0.5521 after_max=0.3291 after_rms=0.003792
+STAGE advectVelocity(dt) 2692.570
+STAGE addVelocitySource(1.0f) 0.468
+STAGE addDensitySource(1.0f) 0.000
+STAGE addForces(dt) 0.000
+STAGE enforceBoundaryVelocity() 0.463
+STAGE computeDivergence() 31.653
+STAGE solvePressure(dt, 100) 3687.973
+STAGE applyPressureGradient(dt) 106.883
+STAGE advectDensity(dt) 860.438
+=== 192 warm=3
+
+RESULT grid=192x288x192 cells=10616832 ms_per_step=11868.00 min=11416.98 max=12337.92 steps=3
+DIV before_max=195 before_rms=0.5112 after_max=0.4148 after_rms=0.003614
+STAGE advectVelocity(dt) 4375.935
+STAGE addVelocitySource(1.0f) 0.680
+STAGE addDensitySource(1.0f) 0.000
+STAGE addForces(dt) 0.000
+STAGE enforceBoundaryVelocity() 0.844
+STAGE computeDivergence() 52.018
+STAGE solvePressure(dt, 100) 5865.345
+STAGE applyPressureGradient(dt) 167.014
+STAGE advectDensity(dt) 1406.132
+=== 224 warm=2
+
+RESULT grid=224x336x224 cells=16859136 ms_per_step=17772.57 min=16561.65 max=18573.80 steps=3
+DIV before_max=218.4 before_rms=0.4795 after_max=0.4586 after_rms=0.003143
+STAGE advectVelocity(dt) 6710.718
+STAGE addVelocitySource(1.0f) 0.939
+STAGE addDensitySource(1.0f) 0.000
+STAGE addForces(dt) 0.000
+STAGE enforceBoundaryVelocity() 1.054
+STAGE computeDivergence() 76.575
+STAGE solvePressure(dt, 100) 8535.490
+STAGE applyPressureGradient(dt) 238.652
+STAGE advectDensity(dt) 2209.116
