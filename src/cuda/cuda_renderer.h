@@ -104,6 +104,7 @@ private:
 
     VolumeTexture density_;
     VolumeTexture temperature_;
+    VolumeTexture color_;          // float4: density-weighted smoke color; allocated once the solver tracks color
     VolumeTexture lightDepth_;     // float4: smoke optical depth toward the sun and the sky, then solid visibility toward the sun and the sky
     VolumeTexture sdf_;            // Signed distance to the solid, clamped at the domain edge
     VolumeTexture velocity_; // Averaged velocity
@@ -128,6 +129,7 @@ private:
     static constexpr uint64_t kNeverBuilt = UINT64_MAX;
     uint64_t densityVersion_ = kNeverBuilt;      // density_ and sdf_
     uint64_t temperatureVersion_ = kNeverBuilt;  // temperature_, uploaded only while emission is on
+    uint64_t colorVersion_ = kNeverBuilt;        // color_, uploaded only while the solver tracks color
     // The light volume (skyDepth_ and lightDepth_) depends on the smoke and the solid, the sun direction, and the extinction. The other lighting settings are only read per pixel.
     struct LightVolumeInputs {
         uint64_t solverVersion = kNeverBuilt;

@@ -19,8 +19,19 @@ struct SmokeEmitter {
     float noiseFrequency = 9.0f;   // Spatial frequency of the emitter noise (per world unit)
     float orbitRadius = 0.0f;      // Circular motion of the emitter center in the XZ plane
     float orbitSpeed = 0.0f;       // Radians per second
+    float orbitPhase = 0.0f;       // Orbit angle at t = 0 (radians)
     float pulsePeriod = 0.0f;      // Seconds; 0 means continuous emission
     float pulseDuty = 1.0f;        // Fraction of each period during which the emitter is active
+    float pulseDelay = 0.0f;       // Seconds of silence before the first pulse (or before continuous emission)
+    int pulseCount = 0;            // Number of pulses; 0 means unlimited
+    // Scattering color of the injected smoke. The solver only tracks color while some emitter
+    // is not white; the renderer then tints the in-scattered light by it.
+    float3 color = make_float3(1.0f, 1.0f, 1.0f);
+};
+
+struct SolidSphere {
+    float3 center;
+    float radius;
 };
 
 struct SmokeParameters {
@@ -80,6 +91,12 @@ private:
     DeviceGrid3D temperature_next_;
     DeviceGrid3D density_scratch_;
     DeviceGrid3D temperature_scratch_;
+    // Density-weighted smoke color (r, g, b), so that mixing and dissipation act on it exactly
+    // as on density and color = c / density. Allocated the first time a colored emitter is set.
+    DeviceGrid3D color_[3];
+    DeviceGrid3D color_next_[3];
+    DeviceGrid3D color_scratch_[3];
+    bool colored_ = false;
     DeviceGrid3D divergence_;
     DeviceGrid3D residual_;
     DeviceGrid3D solid_; // Binary field which indicates solid existence
@@ -123,13 +140,16 @@ public:
     GridView3D<const float> densityView() const noexcept { return density_.view(); }
     GridView3D<const float> temperatureView() const noexcept { return temperature_.view(); }
     GridView3D<const float> sdfView() const noexcept { return phi_.view(); }
+    // Whether the color fields are tracked. Only then are colorView's results meaningful.
+    bool colored() const noexcept { return colored_; }
+    GridView3D<const float> colorView(int channel) const noexcept { return color_[channel].view(); }
     GridView3D<const float> uView() const noexcept { return macgrid_.u().view(); }
     GridView3D<const float> vView() const noexcept { return macgrid_.v().view(); }
     GridView3D<const float> wView() const noexcept { return macgrid_.w().view(); }
 
     SmokeParameters& parameters() noexcept { return params_; }
     const SmokeParameters& parameters() const noexcept { return params_; }
-    void setEmitters(std::vector<SmokeEmitter> emitters) { emitters_ = std::move(emitters); }
+    void setEmitters(std::vector<SmokeEmitter> emitters);
 
     void copyDensitySlice(int k, float* destination, size_t element_count) const;
     void copyDivergenceSlice(int k, float* destination, size_t element_count) const;
@@ -152,6 +172,8 @@ public:
     void step(float dt);
 
     void setSphereSolid(float3 center, float radius);
+    // Replaces every solid by the union of the given spheres; an empty list removes all solids.
+    void setSphereSolids(const std::vector<SolidSphere>& spheres);
 
     // The next step also computes SolverDiagnostics. fetchDiagnostics reads them back
     // (blocking until that step has finished) and returns false if none are pending.

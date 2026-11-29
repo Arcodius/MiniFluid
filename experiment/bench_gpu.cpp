@@ -20,11 +20,11 @@ int main(int argc, char** argv) {
     const float dt = 1.0f / 60.0f;
 
     CudaFluidSolver solver(nx, ny, nz, 1.0f / nx, 1.0f);
-    solver.setSphereSolid(make_float3(0.5f, 0.75f, 0.5f), 0.25f);  // same order as main.cpp: OnInit, then applyPreset
     auto presets = makeScenePresets();
     solver.parameters() = presets[preset].parameters;
     if (argc > 6) solver.parameters().pressureCycles = std::atoi(argv[6]);
     solver.setEmitters(presets[preset].emitters);
+    solver.setSphereSolids(presets[preset].solids);  // same order as main.cpp's applyPreset
     solver.reset();
 
     cudaDeviceProp prop{}; CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));

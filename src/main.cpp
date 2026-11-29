@@ -29,6 +29,10 @@ D3D11InteropTarget gInterop;  // Invalid unless init() succeeded; then frames sk
 static int gDone;
 static bool gScreenshotRequested;
 static std::string gScreenshotPath; // Empty: next free screenshot_N.png
+// With --record <dir>, every simulation step renders one frame and saves it as
+// <dir>/frame_<step>.png, where <step> is gTotalSteps after that step.
+static std::string gRecordDirectory;  // Empty: not recording
+static bool gRecordFrameRequested;
 const int WINDOW_WIDTH = 768;
 const int WINDOW_HEIGHT = 768;
 const int RENDER_WIDTH = 768;
@@ -134,6 +138,7 @@ void applyPreset(int index) {
     const ScenePreset& preset = gPresets[gPresetIndex];
     solver.parameters() = preset.parameters;
     solver.setEmitters(preset.emitters);
+    solver.setSphereSolids(preset.solids);
     solver.reset();
     updateProfilerMetadata();
     SDL_Log("Scene %d: %s", gPresetIndex + 1, preset.name);
@@ -147,9 +152,7 @@ void OnInit() {
     camera->setPosition(center + Vector3(0.95f, 0.12f, 1.65f));
     camera->lookAt(center);
     cudaRenderer = new CudaRenderer(solver, *camera, {RENDER_WIDTH, RENDER_HEIGHT});
-
-    // World units: the domain spans [0, 1] in x and z (h = 1 / SIM_W), and 1.5 in y.
-    solver.setSphereSolid(make_float3(0.5f, 0.75f, 0.5f), 0.25f);
+    // Solids come with the scene: applyPreset sets them.
 }
 
 bool update(float deltaTime) {
@@ -212,7 +215,14 @@ bool update(float deltaTime) {
             case SDLK_2:
             case SDLK_3:
             case SDLK_4:
-                applyPreset(static_cast<int>(e.key.key - SDLK_1));
+            case SDLK_5:
+            case SDLK_6:
+            case SDLK_7:
+            case SDLK_8:
+            case SDLK_9:
+                if (static_cast<int>(e.key.key - SDLK_1) < static_cast<int>(gPresets.size())) {
+                    applyPreset(static_cast<int>(e.key.key - SDLK_1));
+                }
                 break;
             default:
                 break;
@@ -431,6 +441,12 @@ void render(Uint64 aTicks) {
         gScreenshotRequested = false;
         saveScreenshot(gScreenshotPath.empty() ? nextScreenshotPath() : gScreenshotPath);
     }
+    if (gRecordFrameRequested) {
+        gRecordFrameRequested = false;
+        char name[32];
+        SDL_snprintf(name, sizeof(name), "frame_%06lld.png", gTotalSteps);
+        saveScreenshot(gRecordDirectory + "/" + name);
+    }
 
     if (gImGuiActive) {
         drawUi();
@@ -485,7 +501,9 @@ void loop() {
         return;
     }
 
-    // Simulation
+    // Simulation. While recording, at most one step runs per iteration so each step gets its own frame.
+    const bool recording = !gRecordDirectory.empty();
+    const int stepLimit = recording ? 1 : maxStepsPerIteration;
     const double simInterval = 1.0 / std::max(gFrameRate.simulationFps, 1);
     int steps = 0;
     if (PAUSE) {
@@ -494,9 +512,12 @@ void loop() {
         int stepsDue = 1;
         if (gFrameRate.limitSimulation) {
             simAccumulator += frameDt;
-            stepsDue = std::min(static_cast<int>(simAccumulator / simInterval), maxStepsPerIteration);
+            stepsDue = std::min(static_cast<int>(simAccumulator / simInterval), stepLimit);
             simAccumulator -= stepsDue * simInterval;
-            if (stepsDue == maxStepsPerIteration) {
+            if (recording) {
+                // Saving may be slower than the step rate: keep at most one step owed, not the whole backlog.
+                simAccumulator = std::min(simAccumulator, simInterval);
+            } else if (stepsDue == maxStepsPerIteration) {
                 simAccumulator = 0.0;   // Too far behind: drop the backlog instead of spiralling
             }
         } else {
@@ -522,16 +543,18 @@ void loop() {
     const bool exitReached = (gExitSteps >= 0 && gTotalSteps >= gExitSteps)
         || (gExitAfterNs > 0 && nowNs - gLoopStartNs >= gExitAfterNs);
 
-    // Render
+    // Render. A recorded step is always rendered and saved, regardless of the render limit.
+    const bool recordFrame = recording && steps > 0;
     const Uint64 renderIntervalNs = 1'000'000'000ull / std::max(gFrameRate.renderFps, 1);
     Uint64 renderCheckNs = SDL_GetTicksNS();
-    if (exitReached || !gFrameRate.limitRender || renderCheckNs >= nextRenderNs) {
+    if (exitReached || recordFrame || !gFrameRate.limitRender || renderCheckNs >= nextRenderNs) {
         // Keep a steady cadence, but do not try to catch up on frames missed long ago.
         nextRenderNs = (renderCheckNs - nextRenderNs > renderIntervalNs)
             ? renderCheckNs + renderIntervalNs
             : nextRenderNs + renderIntervalNs;
 
         const Uint64 ticksMs = renderCheckNs / 1'000'000ull;
+        gRecordFrameRequested = recordFrame;
         render(ticksMs);
         updateWindowTitle(ticksMs);
         gRenderRate.add(renderCheckNs, 1);
@@ -648,6 +671,8 @@ static int run(int argc, char** argv) {
             renderScale = std::clamp(std::atoi(argv[++i]), 1, 4);
         } else if (argument == "--exit-after" && i + 1 < argc) {
             gExitAfterNs = static_cast<Uint64>(std::max(std::atof(argv[++i]), 0.0) * 1.0e9);
+        } else if (argument == "--record" && i + 1 < argc) {
+            gRecordDirectory = argv[++i];
         } else if (argument == "--profile") {
             showProfiler = true;
         } else if (argument == "--profile-record" && i + 1 < argc) {
@@ -729,6 +754,18 @@ static int run(int argc, char** argv) {
                 SDL_Log("Recording profile to %s", profileRecordPath.c_str());
             } else {
                 SDL_Log("Failed to open profile recording %s", profileRecordPath.c_str());
+            }
+        }
+
+        if (!gRecordDirectory.empty()) {
+            while (!gRecordDirectory.empty() && (gRecordDirectory.back() == '/' || gRecordDirectory.back() == '\\')) {
+                gRecordDirectory.pop_back();
+            }
+            if (gRecordDirectory.empty() || !SDL_CreateDirectory(gRecordDirectory.c_str())) {
+                SDL_Log("Failed to create record directory: %s", SDL_GetError());
+                gRecordDirectory.clear();
+            } else {
+                SDL_Log("Recording frames to %s", gRecordDirectory.c_str());
             }
         }
 

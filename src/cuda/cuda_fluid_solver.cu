@@ -22,6 +22,7 @@ struct DeviceEmitter {
     float velocityJitter;
     float noiseFrequency;
     float strength;
+    float3 color;
 };
 
 struct DeviceEmitterSet {
@@ -89,19 +90,25 @@ __global__ void restrictSolidKernel(
     coarse_solid(i, j, k) = all_solid ? 1.0f : 0.0f;
 }
 
-// Smoke cannot exist inside a solid: clear density and temperature in solid cells.
-__global__ void zeroInSolidKernel(
-    GridView3D<float> density,
-    GridView3D<float> temperature,
-    GridView3D<const float> solid) {
+// Cell-centered smoke fields: density, temperature and, when tracked, the three color channels.
+constexpr int kMaxScalarFields = 5;
+
+struct ScalarFields {
+    GridView3D<float> fields[kMaxScalarFields];
+    int count;
+};
+
+// Smoke cannot exist inside a solid: clear every smoke field in solid cells.
+__global__ void zeroInSolidKernel(ScalarFields scalars, GridView3D<const float> solid) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int j = blockIdx.y * blockDim.y + threadIdx.y;
     const int k = blockIdx.z * blockDim.z + threadIdx.z;
-    if (i >= density.nx || j >= density.ny || k >= density.nz) return;
+    if (i >= solid.nx || j >= solid.ny || k >= solid.nz) return;
 
     if (isSolid(solid, i, j, k)) {
-        density(i, j, k) = 0.0f;
-        temperature(i, j, k) = 0.0f;
+        for (int n = 0; n < scalars.count; ++n) {
+            scalars.fields[n](i, j, k) = 0.0f;
+        }
     }
 }
 
@@ -416,15 +423,71 @@ GridView3D<const float> constView(DeviceGrid3D& grid) {
     return static_cast<const DeviceGrid3D&>(grid).view();
 }
 
+// Advects N cell-centered fields that share one backtrace. On return current[n] holds the
+// result; next[n] and scratch[n] hold intermediate data.
+template<int N>
+void advectCellFields(
+    DeviceGrid3D* const* current,
+    DeviceGrid3D* const* next,
+    DeviceGrid3D* const* scratch,
+    const float* decay,
+    bool maccormack,
+    GridView3D<const float> u,
+    GridView3D<const float> v,
+    GridView3D<const float> w,
+    float h, float dt) {
+    const float3 offset = make_float3(0.5f, 0.5f, 0.5f);
+    if (!maccormack) {
+        AdvectFields<N> fields{};
+        for (int n = 0; n < N; ++n) {
+            fields.source[n] = constView(*current[n]);
+            fields.destination[n] = next[n]->view();
+            fields.decay[n] = decay[n];
+        }
+        launchAdvect<N>(fields, u, v, w, offset, h, dt);
+        for (int n = 0; n < N; ++n) {
+            std::swap(*current[n], *next[n]);
+        }
+        return;
+    }
+
+    AdvectFields<N> forward{};
+    AdvectFields<N> backward{};
+    CorrectFields<N> correct{};
+    for (int n = 0; n < N; ++n) {
+        forward.source[n] = constView(*current[n]);
+        forward.destination[n] = next[n]->view();
+        forward.decay[n] = 1.0f;
+        backward.source[n] = constView(*next[n]);
+        backward.destination[n] = scratch[n]->view();
+        backward.decay[n] = 1.0f;
+        correct.original[n] = constView(*current[n]);
+        correct.forward[n] = constView(*next[n]);
+        correct.result[n] = scratch[n]->view();
+        correct.decay[n] = decay[n];
+    }
+    launchAdvect<N>(forward, u, v, w, offset, h, dt);
+    launchAdvect<N>(backward, u, v, w, offset, h, -dt);
+    launchMaccormackCorrect<N>(correct, u, v, w, offset, h, dt);
+    for (int n = 0; n < N; ++n) {
+        std::swap(*current[n], *scratch[n]);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Sources and forces
 // ---------------------------------------------------------------------------
 
 // Launched over (nx + 1) x (ny + 1) x (nz + 1) so each thread can update one cell and the
 // three faces on its lower side.
+// The color views are only touched when colored is nonzero; otherwise they may be empty.
 __global__ void addSourcesKernel(
     GridView3D<float> density,
     GridView3D<float> temperature,
+    GridView3D<float> red,
+    GridView3D<float> green,
+    GridView3D<float> blue,
+    int colored,
     GridView3D<float> u,
     GridView3D<float> v,
     GridView3D<float> w,
@@ -457,7 +520,18 @@ __global__ void addSourcesKernel(
             if (falloff > 0.0f) {
                 const float noise = fbm(emitterNoiseCoordinate(e, p, set.time));
                 const float modulation = fmaxf(1.0f + e.noiseAmplitude * noise, 0.0f);
-                density(i, j, k) = fmaxf(density(i, j, k), e.density * falloff * modulation);
+                const float previous = density(i, j, k);
+                const float injected = e.density * falloff * modulation;
+                if (injected > previous) {
+                    density(i, j, k) = injected;
+                    // The added density carries the emitter's color; what was there keeps its own.
+                    if (colored) {
+                        const float added = injected - previous;
+                        red(i, j, k) += e.color.x * added;
+                        green(i, j, k) += e.color.y * added;
+                        blue(i, j, k) += e.color.z * added;
+                    }
+                }
                 temperature(i, j, k) = fmaxf(temperature(i, j, k), e.temperature * falloff * modulation);
             }
         }
@@ -1097,6 +1171,40 @@ void CudaFluidSolver::reset() {
 void CudaFluidSolver::initDensity() {
     clearDeviceGrid(density_);
     clearDeviceGrid(temperature_);
+    if (colored_) {
+        for (DeviceGrid3D& channel : color_) {
+            clearDeviceGrid(channel);
+        }
+    }
+}
+
+void CudaFluidSolver::setEmitters(std::vector<SmokeEmitter> emitters) {
+    emitters_ = std::move(emitters);
+    const bool colored = std::any_of(emitters_.begin(), emitters_.end(), [](const SmokeEmitter& e) {
+        return e.color.x != 1.0f || e.color.y != 1.0f || e.color.z != 1.0f;
+    });
+    if (colored == colored_) {
+        return;
+    }
+    colored_ = colored;
+    ++version_;
+    if (!colored_) {
+        return;  // The fields stay allocated; they are simply no longer read or updated
+    }
+
+    const int nx = macgrid_.nx();
+    const int ny = macgrid_.ny();
+    const int nz = macgrid_.nz();
+    for (int c = 0; c < 3; ++c) {
+        if (color_[c].size() == 0) {
+            color_[c] = DeviceGrid3D(nx, ny, nz);
+            color_next_[c] = DeviceGrid3D(nx, ny, nz);
+            color_scratch_[c] = DeviceGrid3D(nx, ny, nz);
+        }
+        // Smoke that already exists was emitted white: c = density.
+        CUDA_CHECK(cudaMemcpy(color_[c].view().data, density_.view().data,
+            density_.size() * sizeof(float), cudaMemcpyDeviceToDevice));
+    }
 }
 
 void CudaFluidSolver::initVelocity() {
@@ -1156,7 +1264,7 @@ void CudaFluidSolver::addSources(float dt) {
     for (int n = 0; n < set.count; ++n) {
         const SmokeEmitter& e = emitters_[n];
         DeviceEmitter& d = set.emitters[n];
-        const float angle = e.orbitSpeed * time_;
+        const float angle = e.orbitPhase + e.orbitSpeed * time_;
         d.center = make_float3(
             e.center.x + e.orbitRadius * std::cos(angle),
             e.center.y,
@@ -1169,10 +1277,13 @@ void CudaFluidSolver::addSources(float dt) {
         d.noiseAmplitude = e.noiseAmplitude;
         d.velocityJitter = e.velocityJitter;
         d.noiseFrequency = e.noiseFrequency;
-        d.strength = 1.0f;
-        if (e.pulsePeriod > 0.0f) {
-            const float phase = std::fmod(time_, e.pulsePeriod) / e.pulsePeriod;
-            d.strength = phase < e.pulseDuty ? 1.0f : 0.0f;
+        d.color = e.color;
+        const float active = time_ - e.pulseDelay;  // Time since the emitter switched on
+        d.strength = active >= 0.0f ? 1.0f : 0.0f;
+        if (active >= 0.0f && e.pulsePeriod > 0.0f) {
+            const float phase = std::fmod(active, e.pulsePeriod) / e.pulsePeriod;
+            const bool pulsesLeft = e.pulseCount <= 0 || active < e.pulsePeriod * e.pulseCount;
+            d.strength = (pulsesLeft && phase < e.pulseDuty) ? 1.0f : 0.0f;
         }
     }
 
@@ -1182,6 +1293,7 @@ void CudaFluidSolver::addSources(float dt) {
     const int nz = macgrid_.nz();
     addSourcesKernel<<<blocksFor(nx + 1, ny + 1, nz + 1, threads), threads>>>(
         density_.view(), temperature_.view(),
+        color_[0].view(), color_[1].view(), color_[2].view(), colored_ ? 1 : 0,
         macgrid_.u().view(), macgrid_.v().view(), macgrid_.w().view(),
         set, macgrid_.spacing());
     CUDA_CHECK(cudaGetLastError());
@@ -1300,52 +1412,41 @@ void CudaFluidSolver::applyPressureGradient(float dt) {
         macgrid_.w().view(), pressure, constView(solid_), inv_rho, inv_h, dt, open_top, open_sides);
 }
 
-// Advects smoke density and temperature together; both live at cell centers.
+// Advects smoke density, temperature and (when tracked) color together; all live at cell centers.
 void CudaFluidSolver::advectDensity(float dt) {
     const float h = macgrid_.spacing();
     const auto u = constView(macgrid_.u());
     const auto v = constView(macgrid_.v());
     const auto w = constView(macgrid_.w());
-    const float3 offset = make_float3(0.5f, 0.5f, 0.5f);
     const float density_decay = std::exp(-params_.densityDissipation * dt);
     const float temperature_decay = std::exp(-params_.temperatureCooling * dt);
 
-    // Run after the swaps below, once density_ / temperature_ hold the advected result.
-    const auto zeroInSolids = [this]() {
-        const dim3 threads(8, 8, 4);
-        const GridView3D<float> d = density_.view();
-        zeroInSolidKernel<<<blocksFor(d.nx, d.ny, d.nz, threads), threads>>>(
-            d, temperature_.view(), constView(solid_));
-        CUDA_CHECK(cudaGetLastError());
-    };
+    // Color is density-weighted, so it dissipates with the density and c / density is unchanged.
+    DeviceGrid3D* current[kMaxScalarFields] = {
+        &density_, &temperature_, &color_[0], &color_[1], &color_[2]};
+    DeviceGrid3D* next[kMaxScalarFields] = {
+        &density_next_, &temperature_next_, &color_next_[0], &color_next_[1], &color_next_[2]};
+    DeviceGrid3D* scratch[kMaxScalarFields] = {
+        &density_scratch_, &temperature_scratch_,
+        &color_scratch_[0], &color_scratch_[1], &color_scratch_[2]};
+    const float decay[kMaxScalarFields] = {
+        density_decay, temperature_decay, density_decay, density_decay, density_decay};
 
-    if (!params_.maccormackScalars) {
-        launchAdvect<2>({
-            {constView(density_), constView(temperature_)},
-            {density_next_.view(), temperature_next_.view()},
-            {density_decay, temperature_decay}}, u, v, w, offset, h, dt);
-        std::swap(density_, density_next_);
-        std::swap(temperature_, temperature_next_);
-        zeroInSolids();
-        return;
+    if (colored_) {
+        advectCellFields<5>(current, next, scratch, decay, params_.maccormackScalars, u, v, w, h, dt);
+    } else {
+        advectCellFields<2>(current, next, scratch, decay, params_.maccormackScalars, u, v, w, h, dt);
     }
 
-    launchAdvect<2>({
-        {constView(density_), constView(temperature_)},
-        {density_next_.view(), temperature_next_.view()},
-        {1.0f, 1.0f}}, u, v, w, offset, h, dt);
-    launchAdvect<2>({
-        {constView(density_next_), constView(temperature_next_)},
-        {density_scratch_.view(), temperature_scratch_.view()},
-        {1.0f, 1.0f}}, u, v, w, offset, h, -dt);
-    launchMaccormackCorrect<2>({
-        {constView(density_), constView(temperature_)},
-        {constView(density_next_), constView(temperature_next_)},
-        {density_scratch_.view(), temperature_scratch_.view()},
-        {density_decay, temperature_decay}}, u, v, w, offset, h, dt);
-    std::swap(density_, density_scratch_);
-    std::swap(temperature_, temperature_scratch_);
-    zeroInSolids();
+    ScalarFields scalars{};
+    scalars.count = colored_ ? 5 : 2;
+    for (int n = 0; n < scalars.count; ++n) {
+        scalars.fields[n] = current[n]->view();
+    }
+    const dim3 threads(8, 8, 4);
+    const GridView3D<const float> solid = constView(solid_);
+    zeroInSolidKernel<<<blocksFor(solid.nx, solid.ny, solid.nz, threads), threads>>>(scalars, solid);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void CudaFluidSolver::step(float dt) {
@@ -1371,7 +1472,12 @@ void CudaFluidSolver::step(float dt) {
 #pragma region Solids
 
 void CudaFluidSolver::setSphereSolid(float3 center, float radius) {
-    SphereSDF s{center, radius};
+    setSphereSolids({SolidSphere{center, radius}});
+}
+
+void CudaFluidSolver::setSphereSolids(const std::vector<SolidSphere>& spheres) {
+    // With no solid, the distance field is "very far from everything" (zero would mean "on the surface").
+    constexpr float kFar = 1000.0f;
     Grid3D mask(nx(), ny(), nz(), spacing());
     Grid3D distance(nx(), ny(), nz(), spacing());
     const float h = spacing();
@@ -1379,7 +1485,10 @@ void CudaFluidSolver::setSphereSolid(float3 center, float radius) {
         for (int j = 0; j < ny(); ++j) {
             for (int i = 0; i < nx(); ++i) {
                 float3 p = make_float3((i+0.5f)*h, (j+0.5f)*h, (k+0.5f)*h);
-                const float d = s.phi(p);
+                float d = kFar;  // Distance to the union: the nearest sphere
+                for (const SolidSphere& sphere : spheres) {
+                    d = std::min(d, SphereSDF{sphere.center, sphere.radius}.phi(p));
+                }
                 distance(i, j, k) = d;
                 mask(i, j, k) = d < 0.0f ? 1.0f : 0.0f;
             }

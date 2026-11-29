@@ -32,6 +32,7 @@ struct RenderParams {
     int lit;
     int emission;
     int floor;
+    int colored;            // The color texture holds smoke color; otherwise all smoke is white
 };
 
 constexpr float kPi = 3.14159265358979f;
@@ -350,6 +351,21 @@ __global__ void velocityKernel(GridView3D<const float> u, GridView3D<const float
     surf3Dwrite(make_float4(vu, vv, vw, 0.0f), velocity, i * sizeof(float4), j, k);
 }
 
+// Packs the solver's three density-weighted color channels into one float4 volume, so the ray
+// march needs a single filtered fetch per sample.
+__global__ void colorKernel(
+    GridView3D<const float> red, GridView3D<const float> green, GridView3D<const float> blue,
+    cudaSurfaceObject_t color) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int j = blockIdx.y * blockDim.y + threadIdx.y;
+    const int k = blockIdx.z * blockDim.z + threadIdx.z;
+    if (i >= red.nx || j >= red.ny || k >= red.nz) {
+        return;
+    }
+    surf3Dwrite(make_float4(red(i, j, k), green(i, j, k), blue(i, j, k), 0.0f),
+        color, i * sizeof(float4), j, k);
+}
+
 // ---------------------------------------------------------------------------
 // Shading
 // ---------------------------------------------------------------------------
@@ -488,6 +504,7 @@ __device__ bool projectToCamera(
 __global__ void renderKernel(
     cudaTextureObject_t density,
     cudaTextureObject_t temperature,
+    cudaTextureObject_t color,
     cudaTextureObject_t lightDepth,
     cudaTextureObject_t sdf,
     cudaTextureObject_t velocity,
@@ -564,12 +581,22 @@ __global__ void renderKernel(
             const float4 velo4 = tex3D<float4>(velocity, p.x * invCellSize, p.y * invCellSize, p.z * invCellSize);
             const float3 u = make_float3(velo4.x, velo4.y, velo4.z);
 
+            // Smoke color = filtered (density * color) / filtered density. It tints the scattered
+            // light only: extinction, and so every shadow, stays gray.
+            float3 tint = make_float3(1.0f, 1.0f, 1.0f);
+            if (params.colored) {
+                const float4 c = tex3D<float4>(color,
+                    p.x * invCellSize, p.y * invCellSize, p.z * invCellSize);
+                const float invValue = 1.0f / value;
+                tint = make_float3(saturate(c.x * invValue), saturate(c.y * invValue), saturate(c.z * invValue));
+            }
+
             if (!params.lit) {
                 const float alpha = 1.0f - expf(-value * params.extinction * stepSize);
                 const float contribution = transmittance * alpha;
                 invDepth += contribution / distance;
                 m = add(m, multiply(u, contribution / distance));
-                radiance = add(radiance, multiply(make_float3(0.92f, 0.96f, 1.0f), contribution));
+                radiance = add(radiance, multiply(multiply(make_float3(0.92f, 0.96f, 1.0f), tint), contribution));
                 transmittance *= 1.0f - alpha;
                 continue;
             }
@@ -589,7 +616,7 @@ __global__ void renderKernel(
             const float3 inScattered = multiply(add(
                 multiply(params.sunRadiance, sun),
                 multiply(params.skyRadiance, skyVisibility)),
-                params.albedo);
+                multiply(tint, params.albedo));
             // const float3 inScattered = multiply(u, 2.0f);
 
             // Analytic integration of constant in-scattering over the step.
@@ -960,6 +987,7 @@ RenderParams makeRenderParams(const CudaFluidSolver& solver, const LightingSetti
     params.lit = lighting.lit ? 1 : 0;
     params.emission = lighting.emission ? 1 : 0;
     params.floor = lighting.floor ? 1 : 0;
+    params.colored = solver.colored() ? 1 : 0;
     return params;
 }
 
@@ -986,6 +1014,21 @@ void CudaRenderer::updateVolumes() {
     if (lighting_.emission && temperatureVersion_ != solverVersion) {
         temperature_.copyFrom(solver_.temperatureView());
         temperatureVersion_ = solverVersion;
+    }
+    if (solver_.colored() && colorVersion_ != solverVersion) {
+        if (color_.texture() == 0) {
+            color_ = VolumeTexture(density.nx, density.ny, density.nz,
+                cudaCreateChannelDesc<float4>(), true);
+        }
+        const dim3 t(8, 8, 4);
+        const dim3 b(
+            (density.nx + t.x - 1) / t.x,
+            (density.ny + t.y - 1) / t.y,
+            (density.nz + t.z - 1) / t.z);
+        colorKernel<<<b, t>>>(
+            solver_.colorView(0), solver_.colorView(1), solver_.colorView(2), color_.surface());
+        CUDA_CHECK(cudaGetLastError());
+        colorVersion_ = solverVersion;
     }
     // Unlit rendering never reads the light volume. lightVolumeInputs_ is left as it was, so it
     // still describes what the volume holds, and switching back to lit rebuilds it only if needed.
@@ -1072,7 +1115,8 @@ void CudaRenderer::renderToDevice() {
     {
         const GpuScope scope(GpuStage::RayMarch);
         renderKernel<<<renderBlocks, threads>>>(
-            density_.texture(), temperature_.texture(), lightDepth_.texture(), sdf_.texture(), velocity_.texture(),
+            density_.texture(), temperature_.texture(), color_.texture(),
+            lightDepth_.texture(), sdf_.texture(), velocity_.texture(),
             params, renderCamera,
             static_cast<int>(renderWidth_), static_cast<int>(renderHeight_), frameIndex_, jitterRay,
             hdrPixels_.data(), motionPixels_.data());
