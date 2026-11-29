@@ -42,7 +42,6 @@ int SLICE_DEPTH = SIM_DEPTH / 2;
 constexpr double SIMULATION_DT = 1.0 / 60.0;
 
 CudaFluidSolver solver = CudaFluidSolver(SIM_WIDTH, SIM_HEIGHT, SIM_DEPTH, 1.0f / SIM_WIDTH, 1.0f);
-std::vector<float> gDisplaySlice(SIM_WIDTH * SIM_HEIGHT);
 std::vector<ScenePreset> gPresets = makeScenePresets();
 int gPresetIndex = 0;
 
@@ -394,58 +393,28 @@ void render(Uint64 aTicks) {
     SDL_Texture* texture;
     int textureWidth;
     int textureHeight;
-    if (gDisplayQuantity == DisplayQuantity::Density) {
-        // Interop: CUDA copies the frame straight into the texture. Map waits for D3D to finish with it; unmap must come before SDL_RenderTexture draws it.
-        cudaArray* renderArray = nullptr;
-        if (gInterop.valid()) {
-            const CpuScope renderScope(CpuStage::Render);
-            renderArray = gInterop.map();
-            if (renderArray != nullptr) {
-                cudaRenderer->render(renderArray);
-            }
-        }
+    // Interop: CUDA copies the frame straight into the texture. Map waits for D3D to finish with it; unmap must come before SDL_RenderTexture draws it.
+    cudaArray* renderArray = nullptr;
+    if (gInterop.valid()) {
+        const CpuScope renderScope(CpuStage::Render);
+        renderArray = gInterop.map();
         if (renderArray != nullptr) {
-            PROFILE_CPU(CpuStage::Upload, gInterop.unmap());
-        } else {
-            // Readback path: no interop, or this frame's map failed
-            PROFILE_CPU(CpuStage::Render, cudaRenderer->render(gFrameBuffer, FRAME_BYTES));
-            const CpuScope upload(CpuStage::Upload);
-            if (!SDL_UpdateTexture(gRenderTexture, nullptr, gFrameBuffer, RENDER_WIDTH * 4)) {
-                SDL_Log("Failed to update texture: %s", SDL_GetError());
-            }
+            cudaRenderer->render(renderArray);
         }
-        texture = gRenderTexture;
-        textureWidth = RENDER_WIDTH;
-        textureHeight = RENDER_HEIGHT;
+    }
+    if (renderArray != nullptr) {
+        PROFILE_CPU(CpuStage::Upload, gInterop.unmap());
     } else {
-        {
-            const CpuScope slice(CpuStage::Render);
-            const int nx = solver.nx();
-            const int ny = solver.ny();
-            solver.copyDivergenceSlice(SLICE_DEPTH, gDisplaySlice.data(), gDisplaySlice.size());
-            // Flip vertically so that +y points up on screen.
-            for (int j = 0; j < ny; ++j) {
-                for (int i = 0; i < nx; ++i) {
-                    constexpr float divergenceRange = 1.0f;
-                    const float intensity = normalize(
-                        gDisplaySlice[j * nx + i], -divergenceRange, divergenceRange);
-                    const uint8_t byteValue = toByte(intensity);
-                    const int c = (ny - 1 - j) * nx + i;
-                    gSliceBuffer[c * 4 + 0] = byteValue;
-                    gSliceBuffer[c * 4 + 1] = byteValue;
-                    gSliceBuffer[c * 4 + 2] = byteValue;
-                    gSliceBuffer[c * 4 + 3] = 255;
-                }
-            }
-        }
+        // Readback path: no interop, or this frame's map failed
+        PROFILE_CPU(CpuStage::Render, cudaRenderer->render(gFrameBuffer, FRAME_BYTES));
         const CpuScope upload(CpuStage::Upload);
-        if (!SDL_UpdateTexture(gSliceTexture, nullptr, gSliceBuffer.data(), SIM_WIDTH * 4 * sizeof(uint8_t))) {
+        if (!SDL_UpdateTexture(gRenderTexture, nullptr, gFrameBuffer, RENDER_WIDTH * 4)) {
             SDL_Log("Failed to update texture: %s", SDL_GetError());
         }
-        texture = gSliceTexture;
-        textureWidth = SIM_WIDTH;
-        textureHeight = SIM_HEIGHT;
     }
+    texture = gRenderTexture;
+    textureWidth = RENDER_WIDTH;
+    textureHeight = RENDER_HEIGHT;
 
     {
         const CpuScope present(CpuStage::Present);

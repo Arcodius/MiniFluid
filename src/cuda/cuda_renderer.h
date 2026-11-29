@@ -53,7 +53,7 @@ struct LightingSettings {
     float emissionStrength = 180.0f;
     float exposure = 0.6f;
     bool lit = true;               // false: unlit opacity accumulation on black
-    bool emission = false;         // Temperature-driven glow
+    bool emission = true;         // Temperature-driven glow
     bool floor = true;
 };
 
