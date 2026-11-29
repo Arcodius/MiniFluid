@@ -4,10 +4,20 @@
 
 MiniFluid is an interactive smoke simulator written in C++ and CUDA. It solves the incompressible Euler equations on a 3D grid with about 3.1 million cells (128 × 192 × 128), and it renders the smoke with lighting and shadows, all on the GPU, at interactive frame rates.
 
-<p align="center">
-  <img src="doc/smoke-scenes.png" alt="The four built-in scenes" width="960"><br>
-  <em>Built-in scenes: buoyant plume, colliding jets, smoke rings, wandering source</em>
-</p>
+<table align="center">
+  <tr>
+    <td align="center" width="25%"><a href="doc/scene1.gif"><img src="doc/scene1.gif" alt="Buoyant plume" width="100%"></a><br><em>Buoyant plume</em></td>
+    <td align="center" width="25%"><a href="doc/scene2.gif"><img src="doc/scene2.gif" alt="Colliding jets" width="100%"></a><br><em>Colliding jets</em></td>
+    <td align="center" width="25%"><a href="doc/scene3.gif"><img src="doc/scene3.gif" alt="Smoke rings" width="100%"></a><br><em>Smoke rings</em></td>
+    <td align="center" width="25%"><a href="doc/scene4.gif"><img src="doc/scene4.gif" alt="Wandering source" width="100%"></a><br><em>Wandering source</em></td>
+  </tr>
+  <tr>
+    <td align="center" width="25%"><a href="doc/scene6.gif"><img src="doc/scene6.gif" alt="Leapfrogging vortex rings" width="100%"></a><br><em>Leapfrogging vortex rings</em></td>
+    <td align="center" width="25%"><a href="doc/scene7.gif"><img src="doc/scene7.gif" alt="Colliding smoke spheres" width="100%"></a><br><em>Colliding smoke spheres</em></td>
+    <td align="center" width="25%"><a href="doc/scene8.gif"><img src="doc/scene8.gif" alt="Flow past twin spheres" width="100%"></a><br><em>Flow past twin spheres</em></td>
+    <td align="center" width="25%"><a href="doc/scene9.gif"><img src="doc/scene9.gif" alt="Twin orbiting plumes" width="100%"></a><br><em>Twin orbiting plumes</em></td>
+  </tr>
+</table>
 
 ## Problem
 
@@ -190,7 +200,7 @@ For older (Pascal) GPUs, use the `-laptop` presets (CUDA 12.9, v143 toolset, `sm
 
 | Option | Effect |
 | --- | --- |
-| `--preset <1-4>` | Start with the given scene |
+| `--preset <1-9>` | Start with the given scene (see the scene list below) |
 | `--capture <steps> [file.png]` | Simulate `<steps>` steps offline, save one frame, print timings and exit |
 | `--start-steps <N>` / `--exit-steps <M>` | Pre-roll `N` steps, then start paused / exit after `M` steps |
 | `--profile` / `--profile-record <file.csv>` | Open the profiler / record per-frame timings to CSV |
@@ -201,7 +211,23 @@ For older (Pascal) GPUs, use the `-laptop` presets (CUDA 12.9, v143 toolset, `sm
 
 `python src/log_profile.py <file.csv>` summarizes a recording and plots charts of it.
 
-**Controls:** `WASD` + right-drag moves the camera · `1`–`4` change the scene · `Space` pauses · `R` resets · arrow keys / `PgUp` / `PgDn` move the sun · `L` toggles lit/unlit · `F` toggles emission · `F1` opens the profiler · `F2` opens frame-rate and render settings · `P` saves a screenshot.
+**Controls:** `WASD` + right-drag moves the camera · `1`–`9` change the scene · `Space` pauses · `R` resets · arrow keys / `PgUp` / `PgDn` move the sun · `L` toggles lit/unlit · `F` toggles emission · `F1` opens the profiler · `F2` opens frame-rate and render settings · `P` saves a screenshot.
+
+**Scenes**
+
+| Key | Scene | What it shows |
+| --- | --- | --- |
+| `1` | Buoyant plume | A hot plume rising into a sphere |
+| `2` | Colliding jets | Two horizontal jets meeting below the sphere |
+| `3` | Smoke rings | Periodic puffs rolling up into vortex rings |
+| `4` | Wandering source | A plume whose source circles the floor |
+| `5` | Head-on vortex rings | Two rings fired at each other: they slow down, widen and spread sideways |
+| `6` | Leapfrogging vortex rings | Two coaxial rings fired one after the other take turns passing through each other |
+| `7` | Colliding smoke spheres | Two puffs shot at each other flatten into a sheet that rolls up at its rim |
+| `8` | Flow past twin spheres | A stream dyed in four bands, split and mixed by two spheres side by side |
+| `9` | Twin orbiting plumes | Two sources half a turn apart wind into a double helix |
+
+Scenes 5–9 use colored smoke. The solver then also advects a density-weighted RGB color (only while some emitter is not white, so the other scenes cost nothing extra), and the renderer tints the scattered light by it.
 
 ## Repository Layout
 
