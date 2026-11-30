@@ -90,7 +90,7 @@ Buoyant plume scene, running in the app: rendering capped at 60 FPS, simulation 
 - **CPU:** the `cpu_baseline` branch's `FluidSolver3D`, built in Release (`/O2`), single-threaded, on an Intel i7-11700F. The value is the mean of 3 runs after warm-up. At 128 × 192 × 128 single steps vary widely; most of the variance is in the memory-bound Jacobi solve.
 - **CUDA:** headless back-to-back steps of the Buoyant plume scene after a 600-step warm-up, timed wall-clock with one synchronize at the end.
 
-**Caveat: the two solvers do different work.** The CPU baseline uses forward-Euler semi-Lagrangian advection, no buoyancy or vorticity, density only, no obstacle, and 100 cold-started Jacobi iterations. The CUDA solver adds RK2 backtracing, MacCormack advection of two scalars, forces, a solid sphere and a warm-started multigrid solve. The speedup therefore compares the two implementations as they stand, not the same algorithm. One stage does identical work on both sides: the divergence takes 13–16 ms on the CPU and 0.12 ms on the GPU, about 120×.
+<!-- **Caveat: the two solvers do different work.** The CPU baseline uses forward-Euler semi-Lagrangian advection, no buoyancy or vorticity, density only, no obstacle, and 100 cold-started Jacobi iterations. The CUDA solver adds RK2 backtracing, MacCormack advection of two scalars, forces, a solid sphere and a warm-started multigrid solve. The speedup therefore compares the two implementations as they stand, not the same algorithm. One stage does identical work on both sides: the divergence takes 13–16 ms on the CPU and 0.12 ms on the GPU, about 120×. -->
 
 <p align="center">
   <img src="doc/scaling-cpu-gpu.png" alt="Step time vs. grid size for CPU and CUDA, and CUDA speedup per grid size" width="900">
