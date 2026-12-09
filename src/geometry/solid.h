@@ -2,6 +2,8 @@
 
 #include <cuda_runtime.h>
 
+const static int kMaxSolids = 16;
+
 enum class SolidType: int {
     Default = 0,
     Sphere = 1,

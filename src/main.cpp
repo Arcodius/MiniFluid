@@ -48,6 +48,10 @@ constexpr double SIMULATION_DT = 1.0 / 60.0;
 CudaFluidSolver solver = CudaFluidSolver(SIM_WIDTH, SIM_HEIGHT, SIM_DEPTH, 1.0f / SIM_WIDTH, 1.0f);
 std::vector<ScenePreset> gPresets = makeScenePresets();
 int gPresetIndex = 0;
+std::vector<Solid> gSolids;
+int gSelectedSolid = -1;
+bool gSolidDirty = false;
+bool gDrawSolidsWindow = false;
 
 bool SMOOTH_RENDERING = true;
 bool PAUSE = false;
@@ -138,7 +142,10 @@ void applyPreset(int index) {
     const ScenePreset& preset = gPresets[gPresetIndex];
     solver.parameters() = preset.parameters;
     solver.setEmitters(preset.emitters);
-    solver.setSolids(preset.solids);
+    gSolids = preset.solids;  // An editable copy; the preset itself never changes
+    solver.setSolids(gSolids);
+    gSelectedSolid = -1;
+    gSolidDirty = false;
     solver.reset();
     updateProfilerMetadata();
     SDL_Log("Scene %d: %s", gPresetIndex + 1, preset.name);
@@ -180,6 +187,9 @@ bool update(float deltaTime) {
         }
         if (e.type == SDL_EVENT_KEY_UP && e.key.key == SDLK_F2) {
             gFrameRate.windowVisible = !gFrameRate.windowVisible;
+        }
+        if (e.type == SDL_EVENT_KEY_UP && e.key.key == SDLK_F3) {
+            gDrawSolidsWindow = !gDrawSolidsWindow;
         }
         if (e.type == SDL_EVENT_KEY_UP && !uiKeyboard) {
             switch (e.key.key) {
@@ -335,6 +345,8 @@ std::string nextScreenshotPath() {
     }
 }
 
+#pragma region UI
+
 void drawFrameRateWindow() {
     const ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 10.0f, 10.0f), ImGuiCond_FirstUseEver, ImVec2(1.0f, 0.0f));
@@ -374,6 +386,93 @@ void drawFrameRateWindow() {
     ImGui::End();
 }
 
+// The size field means something different for every type, so a type change starts from these.
+Solid makeDefaultSolid(SolidType type, float3 center) {
+    switch (type) {
+        case SolidType::Sphere: return makeSphere(center, 0.08f);
+        case SolidType::Capsule: return makeCapsule(center, 0.05f, 0.08f);
+        default: return makeBox(center, make_float3(0.07f, 0.07f, 0.07f));
+    }
+}
+
+const char* solidTypeName(SolidType type) {
+    switch (type) {
+        case SolidType::Sphere: return "Sphere";
+        case SolidType::Box: return "Box";
+        case SolidType::Capsule: return "Capsule";
+        default: return "?";
+    }
+}
+
+// Only edits gSolids and raises gSolidDirty; loop() voxelizes the result once per iteration.
+void drawSolidsWindow() {
+    ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowBgAlpha(0.88f);
+    if (ImGui::Begin("Solids (F3)", &gDrawSolidsWindow, ImGuiWindowFlags_AlwaysAutoResize)) {
+        const int count = static_cast<int>(gSolids.size());
+
+        ImGui::BeginDisabled(count >= kMaxSolids);
+        if (ImGui::Button("Add")) {
+            // Just above the bottom emitter, so the effect on the smoke shows at once
+            gSolids.push_back(makeDefaultSolid(SolidType::Box, make_float3(0.5f, 0.25f, 0.5f)));
+            gSelectedSolid = count;
+            gSolidDirty = true;
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::Text("%d / %d", static_cast<int>(gSolids.size()), kMaxSolids);
+
+        for (int i = 0; i < static_cast<int>(gSolids.size()); ++i) {
+            ImGui::PushID(i);  // Two boxes have the same label but must be different widgets
+            if (ImGui::Selectable(solidTypeName(gSolids[i].type), i == gSelectedSolid)) {
+                gSelectedSolid = i;
+            }
+            ImGui::PopID();
+        }
+
+        if (gSelectedSolid >= 0 && gSelectedSolid < static_cast<int>(gSolids.size())) {
+            ImGui::Separator();
+            Solid& solid = gSolids[gSelectedSolid];
+            const float minSize = 2.0f * solver.spacing();  // Thinner solids can fall between cell centers
+            constexpr float maxSize = 0.5f;
+            constexpr float speed = 0.002f;                 // World units per pixel dragged
+            constexpr ImGuiSliderFlags clamp = ImGuiSliderFlags_AlwaysClamp;
+            ImGui::PushItemWidth(200.0f);
+
+            int typeIndex = static_cast<int>(solid.type) - 1;  // SolidType starts at 1
+            if (ImGui::Combo("Type", &typeIndex, "Sphere\0Box\0Capsule\0")) {
+                solid = makeDefaultSolid(static_cast<SolidType>(typeIndex + 1), solid.center);
+                gSolidDirty = true;
+            }
+
+            gSolidDirty |= ImGui::DragFloat3("Center", &solid.center.x, speed, 0.0f, 1.5f, "%.3f", clamp);
+            switch (solid.type) {
+                case SolidType::Sphere:
+                    gSolidDirty |= ImGui::DragFloat("Radius", &solid.size.x, speed, minSize, maxSize, "%.3f", clamp);
+                    break;
+                case SolidType::Box:
+                    gSolidDirty |= ImGui::DragFloat3("Half size", &solid.size.x, speed, minSize, maxSize, "%.3f", clamp);
+                    break;
+                case SolidType::Capsule:
+                    gSolidDirty |= ImGui::DragFloat("Radius", &solid.size.x, speed, minSize, maxSize, "%.3f", clamp);
+                    gSolidDirty |= ImGui::DragFloat("Half length", &solid.size.y, speed, 0.0f, maxSize, "%.3f", clamp);
+                    break;
+                default:
+                    break;
+            }
+            ImGui::PopItemWidth();
+
+            // Last, because erasing invalidates the reference above
+            if (ImGui::Button("Delete")) {
+                gSolids.erase(gSolids.begin() + gSelectedSolid);
+                gSelectedSolid = std::min(gSelectedSolid, static_cast<int>(gSolids.size()) - 1);
+                gSolidDirty = true;
+            }
+        }
+    }
+    ImGui::End();
+}
+
 void drawUi() {
     const CpuScope scope(CpuStage::Ui);
     ImGui_ImplSDLRenderer3_NewFrame();
@@ -381,6 +480,9 @@ void drawUi() {
     ImGui::NewFrame();
     if (gFrameRate.windowVisible) {
         drawFrameRateWindow();
+    }
+    if (gDrawSolidsWindow) {
+        drawSolidsWindow();
     }
     if (profiler().windowVisible()) {
         ProfilerContext context;
@@ -398,6 +500,8 @@ void drawUi() {
     ImGui::Render();
     ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), gSDLRenderer);
 }
+
+#pragma endregion
 
 void render(Uint64 aTicks) {
     SDL_Texture* texture;
@@ -499,6 +603,15 @@ void loop() {
     if (!running) {
         gDone = 1;
         return;
+    }
+
+    // Apply solid edits before the steps, also while paused.
+    if (gSolidDirty) {
+        gSolidDirty = false;
+        const Uint64 start = SDL_GetTicksNS();
+        solver.setSolids(gSolids);
+        SDL_Log("setSolids: %d solids, %.2f ms",
+            static_cast<int>(gSolids.size()), (SDL_GetTicksNS() - start) / 1.0e6);
     }
 
     // Simulation. While recording, at most one step runs per iteration so each step gets its own frame.
