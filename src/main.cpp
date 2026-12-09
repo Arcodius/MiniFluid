@@ -36,9 +36,12 @@ static std::string gRecordDirectory;  // Empty: not recording
 static bool gRecordFrameRequested;
 const int WINDOW_WIDTH = 768;
 const int WINDOW_HEIGHT = 768;
-const int RENDER_WIDTH = 768;
-const int RENDER_HEIGHT = 768;
-constexpr size_t FRAME_BYTES = static_cast<size_t>(RENDER_WIDTH) * RENDER_HEIGHT * 4;
+// The render resolution follows the window's size in pixels (see resizeRenderTarget).
+int gRenderWidth = WINDOW_WIDTH;
+int gRenderHeight = WINDOW_HEIGHT;
+size_t gFrameBytes = 0;          // Size of gFrameBuffer
+bool gInteropTexture = false;    // The render texture is STATIC so that CUDA can write into it
+bool gResizePending = false;     // The window changed size; handled once per loop iteration
 const int SIM_W = 128;
 const int SIM_WIDTH = SIM_W;
 const int SIM_HEIGHT = SIM_W * 1.5;
@@ -126,7 +129,7 @@ void updateProfilerMetadata() {
     profiler().setMetadata({
         {"scene", gPresets[gPresetIndex].name},
         {"grid", std::to_string(SIM_WIDTH) + "x" + std::to_string(SIM_HEIGHT) + "x" + std::to_string(SIM_DEPTH)},
-        {"render", std::to_string(RENDER_WIDTH) + "x" + std::to_string(RENDER_HEIGHT)},
+        {"render", std::to_string(gRenderWidth) + "x" + std::to_string(gRenderHeight)},
         {"dt", std::to_string(SIMULATION_DT)},
         {"pressure_cycles", std::to_string(solver.parameters().pressureCycles)},
         {"multigrid_levels", std::to_string(solver.multigridLevels())},
@@ -142,6 +145,57 @@ void applyPreset(int index) {
     solver.reset();
     updateProfilerMetadata();
     SDL_Log("Scene %d: %s", gPresetIndex + 1, preset.name);
+}
+
+// (Re)creates everything sized by the render resolution: the display texture, its CUDA-D3D11
+// registration, the host readback buffer and the renderer's buffers.
+void createRenderTarget(int width, int height) {
+    gInterop.release();  // Before the texture it registered is destroyed
+    if (gRenderTexture != nullptr) {
+        SDL_DestroyTexture(gRenderTexture);
+        gRenderTexture = nullptr;
+    }
+    if (gFrameBuffer != nullptr) {
+        CUDA_CHECK(cudaFreeHost(gFrameBuffer));
+        gFrameBuffer = nullptr;
+    }
+    gRenderWidth = width;
+    gRenderHeight = height;
+    gFrameBytes = static_cast<size_t>(width) * height * 4;
+    CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&gFrameBuffer), gFrameBytes));  // ABGR8888
+
+    // Interop needs a STATIC texture (D3D11_USAGE_DEFAULT): CUDA cannot register the DYNAMIC one behind STREAMING. But SDL_UpdateTexture on a STATIC texture creates a staging texture on every call, so the readback path gets a STREAMING texture instead.
+    gRenderTexture = SDL_CreateTexture(gSDLRenderer, SDL_PIXELFORMAT_ABGR8888,
+        gInteropTexture ? SDL_TEXTUREACCESS_STATIC : SDL_TEXTUREACCESS_STREAMING, width, height);
+    if (gInteropTexture && !gInterop.init(gSDLRenderer, gRenderTexture)) {
+        SDL_DestroyTexture(gRenderTexture);
+        gRenderTexture = SDL_CreateTexture(gSDLRenderer, SDL_PIXELFORMAT_ABGR8888,
+            SDL_TEXTUREACCESS_STREAMING, width, height);
+    }
+    if (gRenderTexture != nullptr
+        && !SDL_SetTextureScaleMode(gRenderTexture, SMOOTH_RENDERING ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST)) {
+        SDL_Log("Failed to set scale mode: %s", SDL_GetError());
+    }
+    if (cudaRenderer != nullptr) {
+        cudaRenderer->setResolution(width, height);  // Also restarts the TAA history
+    }
+}
+
+// Follows the window: the image is rendered at the window's size in pixels, so it is never
+// stretched. A minimized window (size 0) keeps the old target.
+void handleResize() {
+    if (!gResizePending) {
+        return;
+    }
+    gResizePending = false;
+    int width = 0;
+    int height = 0;
+    SDL_GetCurrentRenderOutputSize(gSDLRenderer, &width, &height);
+    if (width <= 0 || height <= 0 || (width == gRenderWidth && height == gRenderHeight)) {
+        return;
+    }
+    createRenderTarget(width, height);
+    updateProfilerMetadata();
 }
 
 // The panels live in one bar across the top of the window, one tab each.
@@ -176,7 +230,7 @@ ViewMapping currentViewMapping() {
     int outputWidth = 0;
     int outputHeight = 0;
     SDL_GetCurrentRenderOutputSize(gSDLRenderer, &outputWidth, &outputHeight);
-    const SDL_FRect rect = calDstRect(outputWidth, outputHeight, RENDER_WIDTH, RENDER_HEIGHT);
+    const SDL_FRect rect = calDstRect(outputWidth, outputHeight, gRenderWidth, gRenderHeight);
     float x0, y0, x1, y1;
     SDL_RenderCoordinatesToWindow(gSDLRenderer, rect.x, rect.y, &x0, &y0);
     SDL_RenderCoordinatesToWindow(gSDLRenderer, rect.x + rect.w, rect.y + rect.h, &x1, &y1);
@@ -195,7 +249,8 @@ void OnInit() {
     camera->setFovY(50.0f);
     camera->setPosition(center + Vector3(0.95f, 0.12f, 1.65f));
     camera->lookAt(center);
-    cudaRenderer = new CudaRenderer(solver, *camera, {RENDER_WIDTH, RENDER_HEIGHT});
+    cudaRenderer = new CudaRenderer(solver, *camera,
+        {static_cast<size_t>(gRenderWidth), static_cast<size_t>(gRenderHeight)});
     // Solids come with the scene: applyPreset sets them.
 }
 
@@ -306,6 +361,9 @@ bool update(float deltaTime) {
                 ? -1.0f
                 : 1.0f;
             camera->handleScroll(direction * e.wheel.y, deltaTime);
+        }
+        if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+            gResizePending = true;
         }
         if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
             gMouseLookActive = false;
@@ -589,15 +647,15 @@ void render(Uint64 aTicks) {
         PROFILE_CPU(CpuStage::Upload, gInterop.unmap());
     } else {
         // Readback path: no interop, or this frame's map failed
-        PROFILE_CPU(CpuStage::Render, cudaRenderer->render(gFrameBuffer, FRAME_BYTES));
+        PROFILE_CPU(CpuStage::Render, cudaRenderer->render(gFrameBuffer, gFrameBytes));
         const CpuScope upload(CpuStage::Upload);
-        if (!SDL_UpdateTexture(gRenderTexture, nullptr, gFrameBuffer, RENDER_WIDTH * 4)) {
+        if (!SDL_UpdateTexture(gRenderTexture, nullptr, gFrameBuffer, gRenderWidth * 4)) {
             SDL_Log("Failed to update texture: %s", SDL_GetError());
         }
     }
     texture = gRenderTexture;
-    textureWidth = RENDER_WIDTH;
-    textureHeight = RENDER_HEIGHT;
+    textureWidth = gRenderWidth;
+    textureHeight = gRenderHeight;
 
     {
         const CpuScope present(CpuStage::Present);
@@ -673,6 +731,8 @@ void loop() {
         gDone = 1;
         return;
     }
+
+    handleResize();
 
     // Scene edits. Emitters change at once. Solids move toward their targets once per step,
     // with the matching velocity (see SceneEditor::beforeStep); while paused they jump there.
@@ -865,9 +925,9 @@ static int run(int argc, char** argv) {
         return -1;
     }
 
-    CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&gFrameBuffer), FRAME_BYTES)); // ABGR8888
     gSliceBuffer = std::vector<uint8_t>(SIM_WIDTH * SIM_HEIGHT * 4);
-    gSDLWindow = SDL_CreateWindow("MiniFluid", WINDOW_WIDTH, WINDOW_HEIGHT, 0);
+    gSDLWindow = SDL_CreateWindow("MiniFluid", WINDOW_WIDTH, WINDOW_HEIGHT, SDL_WINDOW_RESIZABLE);
+    SDL_SetWindowMinimumSize(gSDLWindow, 320, 240);
     // Interop needs D3D11. Without it (e.g. no D3D11 driver), any renderer works for the readback path.
     gSDLRenderer = SDL_CreateRenderer(gSDLWindow, "direct3d11");
     if (gSDLRenderer == nullptr) {
@@ -881,20 +941,19 @@ static int run(int argc, char** argv) {
         SDL_Log("Failed to disable VSync: %s", SDL_GetError());
     }
     // Interop needs a STATIC texture (D3D11_USAGE_DEFAULT): CUDA cannot register the DYNAMIC one behind STREAMING. But SDL_UpdateTexture on a STATIC texture creates a staging texture on every call, so the readback path gets a STREAMING texture instead.
-    const bool interopRenderer = useInterop && rendererName != nullptr && SDL_strcmp(rendererName, "direct3d11") == 0;
-    gRenderTexture = SDL_CreateTexture(gSDLRenderer, SDL_PIXELFORMAT_ABGR8888,
-        interopRenderer ? SDL_TEXTUREACCESS_STATIC : SDL_TEXTUREACCESS_STREAMING, RENDER_WIDTH, RENDER_HEIGHT);
-    if (interopRenderer && !gInterop.init(gSDLRenderer, gRenderTexture)) {
-        SDL_DestroyTexture(gRenderTexture);
-        gRenderTexture = SDL_CreateTexture(gSDLRenderer, SDL_PIXELFORMAT_ABGR8888,
-            SDL_TEXTUREACCESS_STREAMING, RENDER_WIDTH, RENDER_HEIGHT);
+    gInteropTexture = useInterop && rendererName != nullptr && SDL_strcmp(rendererName, "direct3d11") == 0;
+    {
+        int outputWidth = 0;
+        int outputHeight = 0;
+        SDL_GetCurrentRenderOutputSize(gSDLRenderer, &outputWidth, &outputHeight);
+        createRenderTarget(outputWidth > 0 ? outputWidth : WINDOW_WIDTH, outputHeight > 0 ? outputHeight : WINDOW_HEIGHT);
     }
     SDL_Log("Display path: %s", gInterop.valid() ? "CUDA-D3D11 interop" : "host readback");
     gSliceTexture = SDL_CreateTexture(gSDLRenderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, SIM_WIDTH, SIM_HEIGHT);
     if (!gSDLWindow || !gSDLRenderer || !gRenderTexture || !gSliceTexture){
         SDL_Log("Initialization failed: %s", SDL_GetError());
     }
-    for (SDL_Texture* texture : {gRenderTexture, gSliceTexture}) {
+    for (SDL_Texture* texture : {gSliceTexture}) {
         if (!SDL_SetTextureScaleMode(
             texture,
             SMOOTH_RENDERING ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST)) {
