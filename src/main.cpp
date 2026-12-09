@@ -12,6 +12,7 @@
 #include <imgui_impl_sdlrenderer3.h>
 
 #include "camera.h"
+#include "editor/scene_editor.h"
 #include "scene_presets.h"
 #include "cuda/cuda_fluid_solver.h"
 #include "cuda/cuda_renderer.h"
@@ -48,10 +49,7 @@ constexpr double SIMULATION_DT = 1.0 / 60.0;
 CudaFluidSolver solver = CudaFluidSolver(SIM_WIDTH, SIM_HEIGHT, SIM_DEPTH, 1.0f / SIM_WIDTH, 1.0f);
 std::vector<ScenePreset> gPresets = makeScenePresets();
 int gPresetIndex = 0;
-std::vector<Solid> gSolids;
-int gSelectedSolid = -1;
-bool gSolidDirty = false;
-bool gDrawSolidsWindow = false;
+SceneEditor gEditor;  // The editable solids and emitters of the current scene
 
 bool SMOOTH_RENDERING = true;
 bool PAUSE = false;
@@ -80,7 +78,6 @@ DisplayQuantity gDisplayQuantity = DisplayQuantity::Density;
 
 // Simulation and rendering are paced independently. Each simulation step always advances SIMULATION_DT of simulated time; the simulation limit only sets how many steps run per wall-clock second, so a limit other than 60 plays the scene faster or slower than real time.
 struct FrameRateSettings {
-    bool windowVisible = true;
     bool limitSimulation = true;
     int simulationFps = 60;
     bool limitRender = true;
@@ -141,14 +138,54 @@ void applyPreset(int index) {
     gPresetIndex = std::clamp(index, 0, static_cast<int>(gPresets.size()) - 1);
     const ScenePreset& preset = gPresets[gPresetIndex];
     solver.parameters() = preset.parameters;
-    solver.setEmitters(preset.emitters);
-    gSolids = preset.solids;  // An editable copy; the preset itself never changes
-    solver.setSolids(gSolids);
-    gSelectedSolid = -1;
-    gSolidDirty = false;
+    gEditor.load(preset.solids, preset.emitters, solver);  // Editable copies; the preset never changes
     solver.reset();
     updateProfilerMetadata();
     SDL_Log("Scene %d: %s", gPresetIndex + 1, preset.name);
+}
+
+// The panels live in one bar across the top of the window, one tab each.
+enum class PanelTab { Scene, Render, Profiler, Count };
+
+struct TopBarState {
+    bool visible = true;       // F4 hides the whole bar
+    bool expanded = true;      // false: only the tab row is shown
+    PanelTab tab = PanelTab::Scene;
+    bool forceSelect = false;  // Select tab in the tab bar (a key was pressed)
+};
+TopBarState gTopBar;
+
+// F1-F3: show that tab, or fold the panel if it is already showing.
+void toggleTab(PanelTab tab) {
+    if (gTopBar.visible && gTopBar.tab == tab) {
+        gTopBar.expanded = !gTopBar.expanded;
+    } else {
+        gTopBar.tab = tab;
+        gTopBar.expanded = true;
+        gTopBar.forceSelect = true;
+    }
+    gTopBar.visible = true;
+}
+
+// Where the rendered image is in the window, for picking and the gizmo.
+ViewMapping currentViewMapping() {
+    ViewMapping view;
+    if (camera == nullptr || gSDLRenderer == nullptr) {
+        return view;
+    }
+    int outputWidth = 0;
+    int outputHeight = 0;
+    SDL_GetCurrentRenderOutputSize(gSDLRenderer, &outputWidth, &outputHeight);
+    const SDL_FRect rect = calDstRect(outputWidth, outputHeight, RENDER_WIDTH, RENDER_HEIGHT);
+    float x0, y0, x1, y1;
+    SDL_RenderCoordinatesToWindow(gSDLRenderer, rect.x, rect.y, &x0, &y0);
+    SDL_RenderCoordinatesToWindow(gSDLRenderer, rect.x + rect.w, rect.y + rect.h, &x1, &y1);
+    view.camera = camera;
+    view.x = x0;
+    view.y = y0;
+    view.width = x1 - x0;
+    view.height = y1 - y0;
+    return view;
 }
 
 void OnInit() {
@@ -182,14 +219,21 @@ bool update(float deltaTime) {
         const bool uiMouse = gImGuiActive && ImGui::GetIO().WantCaptureMouse;
         const bool uiKeyboard = gImGuiActive && ImGui::GetIO().WantCaptureKeyboard;
         LightingSettings& lighting = cudaRenderer->lighting();
+        // Left clicks and drags on the scene, and Delete / Ctrl+D, belong to the editor.
+        if (gImGuiActive && gEditor.handleEvent(e, currentViewMapping(), uiMouse, uiKeyboard, solver.time())) {
+            continue;
+        }
         if (e.type == SDL_EVENT_KEY_UP && e.key.key == SDLK_F1) {
-            profiler().setWindowVisible(!profiler().windowVisible());
+            toggleTab(PanelTab::Profiler);
         }
         if (e.type == SDL_EVENT_KEY_UP && e.key.key == SDLK_F2) {
-            gFrameRate.windowVisible = !gFrameRate.windowVisible;
+            toggleTab(PanelTab::Render);
         }
         if (e.type == SDL_EVENT_KEY_UP && e.key.key == SDLK_F3) {
-            gDrawSolidsWindow = !gDrawSolidsWindow;
+            toggleTab(PanelTab::Scene);
+        }
+        if (e.type == SDL_EVENT_KEY_UP && e.key.key == SDLK_F4) {
+            gTopBar.visible = !gTopBar.visible;
         }
         if (e.type == SDL_EVENT_KEY_UP && !uiKeyboard) {
             switch (e.key.key) {
@@ -347,130 +391,171 @@ std::string nextScreenshotPath() {
 
 #pragma region UI
 
-void drawFrameRateWindow() {
+void drawRenderPanel() {
+    if (!ImGui::BeginTable("render_panel", 3, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchSame)) {
+        return;
+    }
+    constexpr float width = 150.0f;
+    constexpr ImGuiSliderFlags clamp = ImGuiSliderFlags_AlwaysClamp;
+
+    ImGui::TableNextColumn();
+    ImGui::SeparatorText("Frame rate");
+    ImGui::Checkbox("Limit simulation", &gFrameRate.limitSimulation);
+    ImGui::BeginDisabled(!gFrameRate.limitSimulation);
+    ImGui::SetNextItemWidth(width);
+    ImGui::SliderInt("Steps/s", &gFrameRate.simulationFps, 1, 240, "%d", clamp);
+    ImGui::EndDisabled();
+    ImGui::Checkbox("Limit render", &gFrameRate.limitRender);
+    ImGui::BeginDisabled(!gFrameRate.limitRender);
+    ImGui::SetNextItemWidth(width);
+    ImGui::SliderInt("Frames/s", &gFrameRate.renderFps, 1, 480, "%d", clamp);
+    ImGui::EndDisabled();
+    if (ImGui::Button("Defaults")) {
+        gFrameRate = FrameRateSettings{};
+    }
+    ImGui::Text("Simulation: %.1f steps/s%s", gSimulationRate.rate, PAUSE ? " (paused)" : "");
+    ImGui::Text("Render:     %.1f FPS", gRenderRate.rate);
+    ImGui::TextDisabled("Step dt = 1/%.0f s (fixed)", 1.0 / SIMULATION_DT);
+
+    // Each change restarts the TAA history. Sliders rather than text input: typing "10" would otherwise pass through "1" and restart twice.
+    ImGui::TableNextColumn();
+    ImGui::SeparatorText("Quality");
+    RenderSettings& renderSettings = cudaRenderer->renderSettings();
+    ImGui::SetNextItemWidth(width);
+    ImGui::SliderFloat("Step cells", &renderSettings.stepCells, 0.25f, 40.0f, "%.2f",
+        ImGuiSliderFlags_Logarithmic | clamp);
+    ImGui::SetNextItemWidth(width);
+    ImGui::SliderInt("Render scale", &renderSettings.renderScale, 1, 4, "1/%d", clamp);
+    LightingSettings& lighting = cudaRenderer->lighting();
+    ImGui::Checkbox("Lit (L)", &lighting.lit);
+    ImGui::SameLine();
+    ImGui::Checkbox("Glow (F)", &lighting.emission);
+    ImGui::SameLine();
+    ImGui::Checkbox("Floor (G)", &lighting.floor);
+
+    ImGui::TableNextColumn();
+    ImGui::SeparatorText("Lighting");
+    ImGui::SetNextItemWidth(width);
+    ImGui::SliderFloat("Exposure", &lighting.exposure, 0.05f, 4.0f, "%.2f", ImGuiSliderFlags_Logarithmic | clamp);
+    ImGui::SetNextItemWidth(width);
+    ImGui::SliderFloat("Sun azimuth", &lighting.lightAzimuth, 0.0f, 360.0f, "%.0f deg", clamp);
+    ImGui::SetNextItemWidth(width);
+    ImGui::SliderFloat("Sun elevation", &lighting.lightElevation, 5.0f, 89.0f, "%.0f deg", clamp);
+    ImGui::SetNextItemWidth(width);
+    ImGui::SliderFloat("Sun intensity", &lighting.sunIntensity, 0.0f, 10.0f, "%.2f", clamp);
+    ImGui::SetNextItemWidth(width);
+    ImGui::SliderFloat("Ambient", &lighting.ambientIntensity, 0.0f, 2.0f, "%.2f", clamp);
+    ImGui::SetNextItemWidth(width);
+    ImGui::SliderFloat("Extinction", &lighting.extinction, 1.0f, 400.0f, "%.0f", ImGuiSliderFlags_Logarithmic | clamp);
+    ImGui::SetNextItemWidth(width);
+    ImGui::SliderFloat("Albedo", &lighting.albedo, 0.0f, 1.0f, "%.2f", clamp);
+
+    ImGui::EndTable();
+}
+
+void drawScenePanel() {
+    ImGui::SetNextItemWidth(220.0f);
+    char current[64];
+    SDL_snprintf(current, sizeof(current), "%d  %s", gPresetIndex + 1, gPresets[gPresetIndex].name);
+    if (ImGui::BeginCombo("Preset", current)) {
+        for (int n = 0; n < static_cast<int>(gPresets.size()); ++n) {
+            char label[64];
+            SDL_snprintf(label, sizeof(label), "%d  %s", n + 1, gPresets[n].name);
+            if (ImGui::Selectable(label, n == gPresetIndex)) {
+                applyPreset(n);
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reload")) {
+        applyPreset(gPresetIndex);  // Discards the edits
+    }
+    ImGui::SetItemTooltip("Restore the preset's solids and emitters and restart");
+    ImGui::SameLine();
+    if (ImGui::Button("Reset smoke (R)")) {
+        solver.reset();
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox("Pause (Space)", &PAUSE);
+    ImGui::SameLine();
+    ImGui::TextDisabled("LMB select/drag  Del delete  Ctrl+D duplicate");
+    gEditor.drawPanel(static_cast<float>(SIMULATION_DT));
+}
+
+void drawTopBar() {
+    if (!gTopBar.visible) {
+        profiler().setWindowVisible(false);
+        return;
+    }
     const ImGuiIO& io = ImGui::GetIO();
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 10.0f, 10.0f), ImGuiCond_FirstUseEver, ImVec2(1.0f, 0.0f));
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+    ImGui::SetNextWindowSizeConstraints(
+        ImVec2(io.DisplaySize.x, 0.0f), ImVec2(io.DisplaySize.x, io.DisplaySize.y * 0.6f));
     ImGui::SetNextWindowBgAlpha(0.88f);
-    if (ImGui::Begin("Frame Rate (F2)", &gFrameRate.windowVisible, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::Checkbox("Limit simulation", &gFrameRate.limitSimulation);
-        ImGui::BeginDisabled(!gFrameRate.limitSimulation);
-        ImGui::SetNextItemWidth(160.0f);
-        ImGui::SliderInt("Steps/s", &gFrameRate.simulationFps, 1, 240, "%d", ImGuiSliderFlags_AlwaysClamp);
-        ImGui::EndDisabled();
-
-        ImGui::Checkbox("Limit render", &gFrameRate.limitRender);
-        ImGui::BeginDisabled(!gFrameRate.limitRender);
-        ImGui::SetNextItemWidth(160.0f);
-        ImGui::SliderInt("Frames/s", &gFrameRate.renderFps, 1, 480, "%d", ImGuiSliderFlags_AlwaysClamp);
-        ImGui::EndDisabled();
-
-        if (ImGui::Button("Defaults")) {
-            gFrameRate = FrameRateSettings{};
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove
+        | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings
+        | ImGuiWindowFlags_AlwaysAutoResize;
+    PanelTab shown = gTopBar.tab;
+    if (ImGui::Begin("##top_bar", nullptr, flags)) {
+        static const char* const kLabels[] = {"Scene (F3)", "Render (F2)", "Profiler (F1)"};
+        if (ImGui::BeginTabBar("##tabs")) {
+            for (int n = 0; n < static_cast<int>(PanelTab::Count); ++n) {
+                const PanelTab tab = static_cast<PanelTab>(n);
+                const ImGuiTabItemFlags tabFlags = (gTopBar.forceSelect && tab == gTopBar.tab)
+                    ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+                const bool open = ImGui::BeginTabItem(kLabels[n], nullptr, tabFlags);
+                // Clicking the open tab folds or unfolds the panel; another tab always unfolds it.
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+                    gTopBar.expanded = open ? !gTopBar.expanded : true;
+                }
+                if (open) {
+                    shown = tab;
+                    ImGui::EndTabItem();
+                }
+            }
+            if (ImGui::TabItemButton(gTopBar.expanded ? "Fold" : "Unfold",
+                    ImGuiTabItemFlags_Trailing | ImGuiTabItemFlags_NoTooltip)) {
+                gTopBar.expanded = !gTopBar.expanded;
+            }
+            ImGui::EndTabBar();
+        }
+        if (gTopBar.forceSelect) {
+            gTopBar.forceSelect = shown != gTopBar.tab;
+        } else {
+            gTopBar.tab = shown;
         }
 
-        // Each change restarts the TAA history. Sliders rather than text input: typing "10" would otherwise pass through "1" and restart twice.
-        ImGui::Separator();
-        RenderSettings& renderSettings = cudaRenderer->renderSettings();
-        ImGui::SetNextItemWidth(160.0f);
-        ImGui::SliderFloat("Step cells", &renderSettings.stepCells, 0.25f, 40.0f, "%.2f",
-            ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
-        ImGui::SetNextItemWidth(160.0f);
-        ImGui::SliderInt("Render scale", &renderSettings.renderScale, 1, 4, "1/%d",
-            ImGuiSliderFlags_AlwaysClamp);
-
-        ImGui::Separator();
-        ImGui::Text("Simulation: %.1f steps/s%s", gSimulationRate.rate, PAUSE ? " (paused)" : "");
-        ImGui::Text("Render:     %.1f FPS", gRenderRate.rate);
-        ImGui::TextDisabled("Step dt = 1/%.0f s (fixed)", 1.0 / SIMULATION_DT);
-    }
-    ImGui::End();
-}
-
-// The size field means something different for every type, so a type change starts from these.
-Solid makeDefaultSolid(SolidType type, float3 center) {
-    switch (type) {
-        case SolidType::Sphere: return makeSphere(center, 0.08f);
-        case SolidType::Capsule: return makeCapsule(center, 0.05f, 0.08f);
-        default: return makeBox(center, make_float3(0.07f, 0.07f, 0.07f));
-    }
-}
-
-const char* solidTypeName(SolidType type) {
-    switch (type) {
-        case SolidType::Sphere: return "Sphere";
-        case SolidType::Box: return "Box";
-        case SolidType::Capsule: return "Capsule";
-        default: return "?";
-    }
-}
-
-// Only edits gSolids and raises gSolidDirty; loop() voxelizes the result once per iteration.
-void drawSolidsWindow() {
-    ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowBgAlpha(0.88f);
-    if (ImGui::Begin("Solids (F3)", &gDrawSolidsWindow, ImGuiWindowFlags_AlwaysAutoResize)) {
-        const int count = static_cast<int>(gSolids.size());
-
-        ImGui::BeginDisabled(count >= kMaxSolids);
-        if (ImGui::Button("Add")) {
-            // Just above the bottom emitter, so the effect on the smoke shows at once
-            gSolids.push_back(makeDefaultSolid(SolidType::Box, make_float3(0.5f, 0.25f, 0.5f)));
-            gSelectedSolid = count;
-            gSolidDirty = true;
-        }
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        ImGui::Text("%d / %d", static_cast<int>(gSolids.size()), kMaxSolids);
-
-        for (int i = 0; i < static_cast<int>(gSolids.size()); ++i) {
-            ImGui::PushID(i);  // Two boxes have the same label but must be different widgets
-            if (ImGui::Selectable(solidTypeName(gSolids[i].type), i == gSelectedSolid)) {
-                gSelectedSolid = i;
+        if (gTopBar.expanded) {
+            switch (shown) {
+            case PanelTab::Scene:
+                drawScenePanel();
+                break;
+            case PanelTab::Render:
+                drawRenderPanel();
+                break;
+            case PanelTab::Profiler: {
+                ProfilerContext context;
+                context.sceneName = gPresets[gPresetIndex].name;
+                context.nx = solver.nx();
+                context.ny = solver.ny();
+                context.nz = solver.nz();
+                context.multigridLevels = solver.multigridLevels();
+                context.pressureCycles = solver.parameters().pressureCycles;
+                context.simulationDt = SIMULATION_DT;
+                context.paused = PAUSE;
+                context.outputDirectory = gOutputDirectory;
+                drawProfilerPanel(profiler(), context);
+                break;
             }
-            ImGui::PopID();
-        }
-
-        if (gSelectedSolid >= 0 && gSelectedSolid < static_cast<int>(gSolids.size())) {
-            ImGui::Separator();
-            Solid& solid = gSolids[gSelectedSolid];
-            const float minSize = 2.0f * solver.spacing();  // Thinner solids can fall between cell centers
-            constexpr float maxSize = 0.5f;
-            constexpr float speed = 0.002f;                 // World units per pixel dragged
-            constexpr ImGuiSliderFlags clamp = ImGuiSliderFlags_AlwaysClamp;
-            ImGui::PushItemWidth(200.0f);
-
-            int typeIndex = static_cast<int>(solid.type) - 1;  // SolidType starts at 1
-            if (ImGui::Combo("Type", &typeIndex, "Sphere\0Box\0Capsule\0")) {
-                solid = makeDefaultSolid(static_cast<SolidType>(typeIndex + 1), solid.center);
-                gSolidDirty = true;
-            }
-
-            gSolidDirty |= ImGui::DragFloat3("Center", &solid.center.x, speed, 0.0f, 1.5f, "%.3f", clamp);
-            switch (solid.type) {
-                case SolidType::Sphere:
-                    gSolidDirty |= ImGui::DragFloat("Radius", &solid.size.x, speed, minSize, maxSize, "%.3f", clamp);
-                    break;
-                case SolidType::Box:
-                    gSolidDirty |= ImGui::DragFloat3("Half size", &solid.size.x, speed, minSize, maxSize, "%.3f", clamp);
-                    break;
-                case SolidType::Capsule:
-                    gSolidDirty |= ImGui::DragFloat("Radius", &solid.size.x, speed, minSize, maxSize, "%.3f", clamp);
-                    gSolidDirty |= ImGui::DragFloat("Half length", &solid.size.y, speed, 0.0f, maxSize, "%.3f", clamp);
-                    break;
-                default:
-                    break;
-            }
-            ImGui::PopItemWidth();
-
-            // Last, because erasing invalidates the reference above
-            if (ImGui::Button("Delete")) {
-                gSolids.erase(gSolids.begin() + gSelectedSolid);
-                gSelectedSolid = std::min(gSelectedSolid, static_cast<int>(gSolids.size()) - 1);
-                gSolidDirty = true;
+            default:
+                break;
             }
         }
     }
     ImGui::End();
+    // The profiler only measures while someone looks at it (or it records).
+    profiler().setWindowVisible(gTopBar.expanded && shown == PanelTab::Profiler);
 }
 
 void drawUi() {
@@ -478,25 +563,8 @@ void drawUi() {
     ImGui_ImplSDLRenderer3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
-    if (gFrameRate.windowVisible) {
-        drawFrameRateWindow();
-    }
-    if (gDrawSolidsWindow) {
-        drawSolidsWindow();
-    }
-    if (profiler().windowVisible()) {
-        ProfilerContext context;
-        context.sceneName = gPresets[gPresetIndex].name;
-        context.nx = solver.nx();
-        context.ny = solver.ny();
-        context.nz = solver.nz();
-        context.multigridLevels = solver.multigridLevels();
-        context.pressureCycles = solver.parameters().pressureCycles;
-        context.simulationDt = SIMULATION_DT;
-        context.paused = PAUSE;
-        context.outputDirectory = gOutputDirectory;
-        drawProfilerWindow(profiler(), context);
-    }
+    drawTopBar();
+    gEditor.drawOverlay(currentViewMapping(), solver.time());
     ImGui::Render();
     ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), gSDLRenderer);
 }
@@ -504,6 +572,7 @@ void drawUi() {
 #pragma endregion
 
 void render(Uint64 aTicks) {
+    gEditor.fillOutline(cudaRenderer->outline(), solver.time());
     SDL_Texture* texture;
     int textureWidth;
     int textureHeight;
@@ -605,13 +674,11 @@ void loop() {
         return;
     }
 
-    // Apply solid edits before the steps, also while paused.
-    if (gSolidDirty) {
-        gSolidDirty = false;
-        const Uint64 start = SDL_GetTicksNS();
-        solver.setSolids(gSolids);
-        SDL_Log("setSolids: %d solids, %.2f ms",
-            static_cast<int>(gSolids.size()), (SDL_GetTicksNS() - start) / 1.0e6);
+    // Scene edits. Emitters change at once. Solids move toward their targets once per step,
+    // with the matching velocity (see SceneEditor::beforeStep); while paused they jump there.
+    gEditor.syncEmitters(solver);
+    if (PAUSE) {
+        gEditor.syncPaused(solver);
     }
 
     // Simulation. While recording, at most one step runs per iteration so each step gets its own frame.
@@ -645,6 +712,7 @@ void loop() {
                 solver.requestDiagnostics();
             }
             for (; steps < stepsDue; ++steps) {
+                gEditor.beforeStep(solver, static_cast<float>(SIMULATION_DT));
                 solver.step(static_cast<float>(SIMULATION_DT));
             }
         }
@@ -861,6 +929,10 @@ static int run(int argc, char** argv) {
         ImGui_ImplSDLRenderer3_Init(gSDLRenderer);
         gImGuiActive = true;
 
+        if (showProfiler) {
+            gTopBar.tab = PanelTab::Profiler;
+            gTopBar.forceSelect = true;
+        }
         profiler().setWindowVisible(showProfiler);
         if (!profileRecordPath.empty()) {
             if (profiler().startRecording(profileRecordPath)) {

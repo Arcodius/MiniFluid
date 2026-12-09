@@ -19,6 +19,8 @@ struct ProfilerContext {
 
 // Draws the profiler window inside the current ImGui frame. Closing the window hides it.
 void drawProfilerWindow(FrameProfiler& profiler, const ProfilerContext& context);
+// Draws only the profiler's contents into the current window (or tab).
+void drawProfilerPanel(FrameProfiler& profiler, const ProfilerContext& context);
 
 // <directory><prefix>_YYYYmmdd_HHMMSS.csv
 std::string makeProfilePath(const std::string& directory, const char* prefix);

@@ -36,6 +36,7 @@ enum class GpuStage {
     Pressure,
     Projection,
     AdvectScalars,
+    Solids,       // Voxelizing the solids (CudaFluidSolver::setSolids), between steps
     Diagnostics,
     Volumes,      // Density / temperature upload and light volume
     RayMarch,

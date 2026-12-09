@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <vector>
 
+constexpr int kMaxEmitters = 8;
+
 // A spherical smoke emitter. Positions and radii are in world units; velocity in world units per second.
 struct SmokeEmitter {
     float3 center = make_float3(0.5f, 0.1f, 0.5f);
@@ -39,6 +41,10 @@ struct SmokeParameters {
     float velocityDamping = 0.0f;      // Exponential decay rate of velocity (1/s)
     float3 wind = make_float3(0.0f, 0.0f, 0.0f); // Constant acceleration applied everywhere
     int pressureCycles = 2;            // Multigrid V-cycles per step (warm-started)
+    // While a solid moves, the previous step's pressure is a poor initial guess, so more
+    // cycles are needed for the same residual. 4 brings the divergence back to the level of
+    // 2 cycles in a still scene.
+    int movingSolidPressureCycles = 4;
     // Second-order MacCormack advection with a clamping limiter. On velocity it amplifies
     // grid-scale noise together with vorticity confinement, so it is off by default there.
     bool maccormackScalars = true;
@@ -109,6 +115,8 @@ private:
     std::vector<MultigridLevel> coarse_levels_;
 
     void rebuildCoarseSolids();
+    // Sets every face next to a solid cell to that solid's velocity.
+    void applySolidVelocities();
 
     DeviceBuffer<DiagnosticReduction> diagnostic_reductions_;
     bool diagnostics_requested_ = false;
@@ -120,6 +128,8 @@ private:
 
     SmokeParameters params_;
     std::vector<SmokeEmitter> emitters_;
+    std::vector<Solid> solids_;  // At most kMaxSolids
+    bool solidsMoving_ = false;  // Some solid has a nonzero velocity
     float time_ = 0.0f;
     uint64_t version_ = 0;  // Bumped whenever the fields a renderer reads (density, temperature, solid) change
 public:
@@ -167,8 +177,12 @@ public:
 
     void step(float dt);
 
-    // Replaces every solid by the union of the given solids; an empty list removes all solids.
+    // Replaces every solid by the union of the given solids (at most kMaxSolids); an empty list
+    // removes all solids. Moving solids are set once per step, with their velocity: the faces
+    // next to them take that velocity, so the fluid is pushed along.
     void setSolids(const std::vector<Solid>& solids);
+    const std::vector<Solid>& solids() const noexcept { return solids_; }
+    const std::vector<SmokeEmitter>& emitters() const noexcept { return emitters_; }
 
     // The next step also computes SolverDiagnostics. fetchDiagnostics reads them back
     // (blocking until that step has finished) and returns false if none are pending.

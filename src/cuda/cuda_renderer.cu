@@ -510,6 +510,7 @@ __global__ void renderKernel(
     cudaTextureObject_t velocity,
     RenderParams params,
     RenderCamera camera,
+    SolidSet solids,
     int width, int height, int frameIndex, float2 jitterRay,
     float4* hdrPixels, float3* motionPixels) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -635,6 +636,13 @@ __global__ void renderKernel(
             const float3 p = add(origin, multiply(direction, solidDistance));
             background = solidColor(p, direction, solidDistance, density, sdf, params);
             invDepth += transmittance / solidDistance;
+            // A moving solid: its surface moves with the velocity of the nearest solid, weighted
+            // like invDepth so that the reprojection treats it as the depth it blends into.
+            int nearest;
+            solidSetPhi(solids, p, nearest);
+            if (nearest >= 0) {
+                m = add(m, multiply(solids.solids[nearest].velocity, transmittance / solidDistance));
+            }
         } else if (floorDistance < FLT_MAX) {
             const float3 p = add(origin, multiply(direction, floorDistance));
             background = floorColor(p, direction, floorDistance, density, lightDepth, sdf, params);
@@ -649,6 +657,31 @@ __global__ void renderKernel(
     motionPixels[y * width + x] = m;
 }
 
+// Coverage of the outline around shape at this pixel, in [0, 1]. Sphere tracing keeps the
+// smallest distance to the shape seen from the eye, as an angle (perspective) or a length
+// (orthographic), and compares it with the pixel size. inside: the ray hits the shape.
+__device__ float outlineCoverage(
+    const Solid& shape, float3 origin, float3 direction, const RenderCamera& camera, int height,
+    float widthPixels, bool& inside) {
+    const float pixelSize = camera.perspective
+        ? 2.0f * camera.tangentHalfFov / height
+        : 2.0f * camera.halfHeight / height;
+    inside = false;
+    float closest = FLT_MAX;
+    float t = 1e-3f;
+    for (int step = 0; step < 160 && t < 50.0f; ++step) {
+        const float d = solidPhi(shape, add(origin, multiply(direction, t)));
+        if (d < 1e-4f) {
+            inside = true;
+            return 0.0f;
+        }
+        closest = fminf(closest, camera.perspective ? d / t : d);
+        // Near the silhouette d gets small; a minimum of half a pixel keeps the ray moving.
+        t += fmaxf(d, 0.5f * pixelSize * (camera.perspective ? t : 1.0f));
+    }
+    return saturate(widthPixels + 0.5f - closest / pixelSize);
+}
+
 // previousCameraValid: false on the first frame, when there is no previous camera to project into.
 // cameraUnchanged: the previous and the current camera are identical. Orthographic cameras are not
 // reprojected, so for them this is the only case in which the history still lines up.
@@ -659,7 +692,8 @@ __global__ void resolveKernel(
     uint8_t* pixels, 
     RenderParams params, RenderCamera previousCamera, bool previousCameraValid, bool cameraUnchanged, RenderCamera currentCamera, 
     int width, int height, int renderWidth, int renderHeight, 
-    bool historyReset, const int maxFrames, const float deltaTime, const float2 jitter) {
+    bool historyReset, const int maxFrames, const float deltaTime, const float2 jitter,
+    SelectionOutline outline) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) {
@@ -774,7 +808,13 @@ __global__ void resolveKernel(
     const float newN = fminf(n + confidence, maxFrames);
     currentHistory[index] = make_float4(rgb.x, rgb.y, rgb.z, newN);
     
-    const float3 color = params.lit ? toneMap(rgb, params.exposure) : rgb;
+    float3 color = params.lit ? toneMap(rgb, params.exposure) : rgb;
+    if (outline.enabled) {
+        bool inside;
+        const float coverage = outlineCoverage(
+            outline.shape, origin, direction, currentCamera, height, outline.widthPixels, inside);
+        color = lerp(color, outline.color, inside ? outline.fill : coverage);
+    }
     const float dither = (gradientNoise(x + 17.0f, y + 59.0f) - 0.5f) / 255.0f;
     int byte = index * 4;
     pixels[byte + 0] = static_cast<uint8_t>(saturate(color.x + dither) * 255.0f + 0.5f);
@@ -1117,7 +1157,7 @@ void CudaRenderer::renderToDevice() {
         renderKernel<<<renderBlocks, threads>>>(
             density_.texture(), temperature_.texture(), color_.texture(),
             lightDepth_.texture(), sdf_.texture(), velocity_.texture(),
-            params, renderCamera,
+            params, renderCamera, makeSolidSet(solver_.solids()),
             static_cast<int>(renderWidth_), static_cast<int>(renderHeight_), frameIndex_, jitterRay,
             hdrPixels_.data(), motionPixels_.data());
         CUDA_CHECK(cudaGetLastError());
@@ -1129,7 +1169,7 @@ void CudaRenderer::renderToDevice() {
             params, previousCamera_, previousCameraValid_, sameCamera(previousCamera_, renderCamera), renderCamera,
             static_cast<int>(width_), static_cast<int>(height_),
             static_cast<int>(renderWidth_), static_cast<int>(renderHeight_),
-            historyNeedsReset(), kMaxAccumulatedFrames, fmaxf(deltaTime, 0.0f), jitterRay);
+            historyNeedsReset(), kMaxAccumulatedFrames, fmaxf(deltaTime, 0.0f), jitterRay, outline_);
         CUDA_CHECK(cudaGetLastError());
     }
     std::swap(historyHdrPixels0_, historyHdrPixels1_);

@@ -443,7 +443,7 @@ std::string makeProfilePath(const std::string& directory, const char* prefix) {
     return directory + prefix + "_" + stamp + ".csv";
 }
 
-void drawProfilerWindow(FrameProfiler& profiler, const ProfilerContext& context) {
+void drawProfilerPanel(FrameProfiler& profiler, const ProfilerContext& context) {
     UiState& ui = uiState();
     const auto& history = profiler.history();
     const uint64_t newestFrame = history.empty() ? ~uint64_t(0) : history.back().frame;
@@ -455,11 +455,7 @@ void drawProfilerWindow(FrameProfiler& profiler, const ProfilerContext& context)
         ui.lastFrame = newestFrame;
     }
 
-    ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(420.0f, 740.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowBgAlpha(0.88f);
-    bool open = true;
-    if (ImGui::Begin("Profiler (F1)", &open)) {
+    {
         ImGui::SetNextItemWidth(80.0f);
         if (ImGui::Combo("Window", &ui.windowChoice, kWindowLabels, IM_ARRAYSIZE(kWindowLabels))) {
             ui.lastRefresh = -1.0;
@@ -488,6 +484,16 @@ void drawProfilerWindow(FrameProfiler& profiler, const ProfilerContext& context)
         if (ImGui::CollapsingHeader("Info")) {
             drawInfo(context, ui);
         }
+    }
+}
+
+void drawProfilerWindow(FrameProfiler& profiler, const ProfilerContext& context) {
+    ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(420.0f, 740.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowBgAlpha(0.88f);
+    bool open = true;
+    if (ImGui::Begin("Profiler", &open)) {
+        drawProfilerPanel(profiler, context);
     }
     ImGui::End();
     if (!open) {

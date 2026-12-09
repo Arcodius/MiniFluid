@@ -9,8 +9,6 @@
 
 namespace {
 
-constexpr int kMaxEmitters = 4;
-
 struct DeviceEmitter {
     float3 center;
     float radius;
@@ -38,36 +36,54 @@ dim3 blocksFor(int nx, int ny, int nz, dim3 threads) {
         (nz + threads.z - 1) / threads.z);
 }
 
+// The finest solid grid stores 1 + the index of the solid that covers the cell, 0 for fluid;
+// the coarse multigrid masks store 1. Either way, a cell is solid above 0.5.
 __device__ bool isSolid(GridView3D<const float> s, int i, int j, int k) {
     if (i < 0 || j < 0 || k < 0 || i >= s.nx || j >= s.ny || k >= s.nz) return false;
-    return s(i, j, k) > 0.5f; // used for a binary mask
+    return s(i, j, k) > 0.5f;
 }
 
-__global__ void solidUKernel(GridView3D<float> u, GridView3D<const float> solid) {
+__device__ int solidIndex(GridView3D<const float> s, int i, int j, int k) {
+    if (i < 0 || j < 0 || k < 0 || i >= s.nx || j >= s.ny || k >= s.nz) return -1;
+    return static_cast<int>(s(i, j, k) + 0.5f) - 1;
+}
+
+// One thread per cell: the union of the solids sampled at the cell center.
+__global__ void voxelizeSolidsKernel(
+    GridView3D<float> solid, GridView3D<float> phi, SolidSet set, float h, float far_distance) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int j = blockIdx.y * blockDim.y + threadIdx.y;
     const int k = blockIdx.z * blockDim.z + threadIdx.z;
-    if (i >= u.nx || j >= u.ny || k >= u.nz) return;
+    if (i >= solid.nx || j >= solid.ny || k >= solid.nz) return;
 
-    if (isSolid(solid, i-1, j, k) || isSolid(solid, i, j, k)) u(i, j, k) = 0.0f;
+    const float3 p = make_float3((i + 0.5f) * h, (j + 0.5f) * h, (k + 0.5f) * h);
+    int nearest;
+    const float d = fminf(solidSetPhi(set, p, nearest), far_distance);
+    phi(i, j, k) = d;
+    solid(i, j, k) = d < 0.0f ? static_cast<float>(nearest + 1) : 0.0f;
 }
 
-__global__ void solidVKernel(GridView3D<float> v, GridView3D<const float> solid) {
+// A face next to a solid cell moves with that solid (no-penetration: u . n = u_solid . n).
+// When both cells are solid, the cell on the upper side is taken; the face is inside the solid
+// then, where only advection reads it. Component: 0 = u, 1 = v, 2 = w.
+template <int Component>
+__global__ void solidVelocityKernel(GridView3D<float> velocity, GridView3D<const float> solid, SolidSet set) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int j = blockIdx.y * blockDim.y + threadIdx.y;
     const int k = blockIdx.z * blockDim.z + threadIdx.z;
-    if (i >= v.nx || j >= v.ny || k >= v.nz) return;
+    if (i >= velocity.nx || j >= velocity.ny || k >= velocity.nz) return;
 
-    if (isSolid(solid, i, j-1, k) || isSolid(solid, i, j, k)) v(i, j, k) = 0.0f;
-}
+    const int di = Component == 0 ? 1 : 0;
+    const int dj = Component == 1 ? 1 : 0;
+    const int dk = Component == 2 ? 1 : 0;
+    int index = solidIndex(solid, i, j, k);
+    if (index < 0) {
+        index = solidIndex(solid, i - di, j - dj, k - dk);
+    }
+    if (index < 0 || index >= set.count) return;
 
-__global__ void solidWKernel(GridView3D<float> w, GridView3D<const float> solid) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const int j = blockIdx.y * blockDim.y + threadIdx.y;
-    const int k = blockIdx.z * blockDim.z + threadIdx.z;
-    if (i >= w.nx || j >= w.ny || k >= w.nz) return;
-
-    if (isSolid(solid, i, j, k-1) || isSolid(solid, i, j, k)) w(i, j, k) = 0.0f;
+    const float3 v = set.solids[index].velocity;
+    velocity(i, j, k) = Component == 0 ? v.x : (Component == 1 ? v.y : v.z);
 }
 
 // A coarse cell is solid only if all 8 of its fine children are solid. Partially solid cells stay fluid, so the coarse operator never closes off a channel the fine level still has open.
@@ -1334,7 +1350,6 @@ void CudaFluidSolver::addForces(float dt) {
 void CudaFluidSolver::enforceBoundaryVelocity() {
     constexpr int tile = 16;
     const dim3 threads(tile, tile);
-    const dim3 t3(8, 8, 4);
 
     const GridView3D<float> u = macgrid_.u().view();
     if (!params_.openSides) {
@@ -1344,16 +1359,12 @@ void CudaFluidSolver::enforceBoundaryVelocity() {
         zeroUBoundaryKernel<<<u_blocks, threads>>>(u, macgrid_.nx());
         CUDA_CHECK(cudaGetLastError());
     }
-    solidUKernel<<<blocksFor(u.nx, u.ny, u.nz, t3), t3>>>(u, constView(solid_));
-    CUDA_CHECK(cudaGetLastError());
 
     const GridView3D<float> v = macgrid_.v().view();
     const dim3 v_blocks(
         (v.nx + tile - 1) / tile,
         (v.nz + tile - 1) / tile);
     zeroVBoundaryKernel<<<v_blocks, threads>>>(v, macgrid_.ny(), params_.openTop ? 1 : 0);
-    CUDA_CHECK(cudaGetLastError());
-    solidVKernel<<<blocksFor(v.nx, v.ny, v.nz, t3), t3>>>(v, constView(solid_));
     CUDA_CHECK(cudaGetLastError());
 
     const GridView3D<float> w = macgrid_.w().view();
@@ -1364,8 +1375,7 @@ void CudaFluidSolver::enforceBoundaryVelocity() {
         zeroWBoundaryKernel<<<w_blocks, threads>>>(w, macgrid_.nz());
         CUDA_CHECK(cudaGetLastError());
     }
-    solidWKernel<<<blocksFor(w.nx, w.ny, w.nz, t3), t3>>>(w, constView(solid_));
-    CUDA_CHECK(cudaGetLastError());
+    applySolidVelocities();
 }
 
 void CudaFluidSolver::computeDivergence() {
@@ -1458,7 +1468,10 @@ void CudaFluidSolver::step(float dt) {
     PROFILE_GPU(GpuStage::Boundary, enforceBoundaryVelocity());
 
     PROFILE_GPU(GpuStage::Divergence, computeDivergence());
-    PROFILE_GPU(GpuStage::Pressure, solvePressure(dt, params_.pressureCycles));
+    const int cycles = solidsMoving_
+        ? std::max(params_.pressureCycles, params_.movingSolidPressureCycles)
+        : params_.pressureCycles;
+    PROFILE_GPU(GpuStage::Pressure, solvePressure(dt, cycles));
     PROFILE_GPU(GpuStage::Projection, applyPressureGradient(dt));
 
     PROFILE_GPU(GpuStage::AdvectScalars, advectDensity(dt));
@@ -1475,28 +1488,43 @@ void CudaFluidSolver::step(float dt) {
 #pragma region Solids
 
 void CudaFluidSolver::setSolids(const std::vector<Solid>& solids) {
+    solids_.assign(solids.begin(), solids.begin() + std::min(solids.size(), static_cast<size_t>(kMaxSolids)));
+    solidsMoving_ = std::any_of(solids_.begin(), solids_.end(), [](const Solid& s) {
+        return s.velocity.x != 0.0f || s.velocity.y != 0.0f || s.velocity.z != 0.0f;
+    });
     // With no solid, the distance field is "very far from everything" (zero would mean "on the surface").
     constexpr float kFar = 1000.0f;
-    Grid3D mask(nx(), ny(), nz(), spacing());
-    Grid3D distance(nx(), ny(), nz(), spacing());
-    const float h = spacing();
-    for (int k = 0; k < nz(); ++k) {
-        for (int j = 0; j < ny(); ++j) {
-            for (int i = 0; i < nx(); ++i) {
-                float3 p = make_float3((i+0.5f)*h, (j+0.5f)*h, (k+0.5f)*h);
-                float d = kFar;  // Distance to the union: the nearest sphere
-                for (const Solid& solid : solids) {
-                    d = std::min(d, solidPhi(solid, p));
-                }
-                distance(i, j, k) = d;
-                mask(i, j, k) = d < 0.0f ? 1.0f : 0.0f;
-            }
-        }
+    {
+        const GpuScope scope(GpuStage::Solids);
+        const dim3 threads(8, 8, 4);
+        const GridView3D<float> mask = solid_.view();
+        voxelizeSolidsKernel<<<blocksFor(mask.nx, mask.ny, mask.nz, threads), threads>>>(
+            mask, phi_.view(), makeSolidSet(solids_), spacing(), kFar);
+        CUDA_CHECK(cudaGetLastError());
+        rebuildCoarseSolids();
+        // Right away rather than in the next step's boundary pass: a solid that moved here must
+        // already carry its velocity in the faces it now covers when the next advection reads them.
+        applySolidVelocities();
     }
-    solid_.upload(mask);
-    phi_.upload(distance);
-    rebuildCoarseSolids();
     ++version_;
+}
+
+void CudaFluidSolver::applySolidVelocities() {
+    if (solids_.empty()) {
+        return;
+    }
+    const dim3 threads(8, 8, 4);
+    const SolidSet set = makeSolidSet(solids_);
+    const GridView3D<const float> mask = constView(solid_);
+    const GridView3D<float> u = macgrid_.u().view();
+    const GridView3D<float> v = macgrid_.v().view();
+    const GridView3D<float> w = macgrid_.w().view();
+    solidVelocityKernel<0><<<blocksFor(u.nx, u.ny, u.nz, threads), threads>>>(u, mask, set);
+    CUDA_CHECK(cudaGetLastError());
+    solidVelocityKernel<1><<<blocksFor(v.nx, v.ny, v.nz, threads), threads>>>(v, mask, set);
+    CUDA_CHECK(cudaGetLastError());
+    solidVelocityKernel<2><<<blocksFor(w.nx, w.ny, w.nz, threads), threads>>>(w, mask, set);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // Level 0 of the hierarchy is solid_; each coarser mask is restricted from the one above it.

@@ -24,6 +24,7 @@ constexpr std::array<StageInfo, kGpuStageCount> kGpuStages = {{
     {"Pressure solve", "gpu_pressure_ms"},
     {"Projection", "gpu_projection_ms"},
     {"Advect scalars", "gpu_advect_scalars_ms"},
+    {"Solids", "gpu_solids_ms"},
     {"Diagnostics", "gpu_diagnostics_ms"},
     {"Volumes + light", "gpu_volumes_ms"},
     {"Ray march", "gpu_ray_march_ms"},

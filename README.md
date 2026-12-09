@@ -211,7 +211,11 @@ For older (Pascal) GPUs, use the `-laptop` presets (CUDA 12.9, v143 toolset, `sm
 
 `python src/log_profile.py <file.csv>` summarizes a recording and plots charts of it.
 
-**Controls:** `WASD` + right-drag moves the camera · `1`–`9` change the scene · `Space` pauses · `R` resets · arrow keys / `PgUp` / `PgDn` move the sun · `L` toggles lit/unlit · `F` toggles emission · `F1` opens the profiler · `F2` opens frame-rate and render settings · `P` saves a screenshot.
+**Controls:** `WASD` + right-drag moves the camera · `1`–`9` change the scene · `Space` pauses · `R` resets · arrow keys / `PgUp` / `PgDn` move the sun · `L` toggles lit/unlit · `F` toggles emission · `P` saves a screenshot.
+
+**Panels:** a tab bar across the top holds the panels: `F3` Scene, `F2` Render (frame rate, quality, lighting), `F1` Profiler. Pressing the key of the open tab, or clicking it, folds the panel; `F4` hides the bar.
+
+**Editing the scene:** the Scene tab adds, duplicates and deletes solids (sphere, box, capsule, cylinder, ellipsoid; up to 16) and smoke emitters (up to 8), and edits their parameters. Left-click an object in the view to select it: it gets an outline and a translation gizmo. Drag an arrow to move along one axis, a square to move in that plane, the center dot or the object itself to move in the view plane. `Delete` removes the selection, `Ctrl+D` duplicates it. A dragged solid moves at most *Max solid speed* cells per step and pushes the smoke: the faces next to it take its velocity, so the pressure solve sends the fluid around it.
 
 **Scenes**
 
@@ -235,6 +239,8 @@ Scenes 5–9 use colored smoke. The solver then also advects a density-weighted 
 src/
 ├── main.cpp                # App loop, controls, command-line options
 ├── scene_presets.*         # Built-in scenes
+├── editor/                 # Scene editor: picking, gizmo, solid and emitter panels
+├── geometry/               # Solid shapes and their signed distance functions
 ├── fluid_solver_2d/3d.*    # CPU reference solvers
 ├── profile/                # Frame profiler and ImGui window
 ├── log_profile.py          # Profiler CSV analysis

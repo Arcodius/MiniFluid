@@ -1,5 +1,6 @@
 #pragma once
 
+#include "geometry/solid.h"
 #include "grid.h"
 
 #include <cstddef>
@@ -72,6 +73,16 @@ struct RenderSettings {
     }
 };
 
+// An outline drawn around one shape on top of the final image, e.g. the selected object of the
+// editor. It is applied after the temporal accumulation, so it neither ghosts nor restarts it.
+struct SelectionOutline {
+    bool enabled = false;
+    Solid shape;                                     // Any shape solidPhi understands
+    float3 color = make_float3(1.0f, 0.65f, 0.1f);
+    float widthPixels = 1.5f;
+    float fill = 0.0f;                               // Tint of the shape's interior, 0..1
+};
+
 // The camera as the ray generation sees it: a plain copy of the values one frame was rendered with.
 struct RenderCamera {
     float3 position;
@@ -111,6 +122,7 @@ private:
     DeviceBuffer<float> skyDepth_;
     LightingSettings lighting_;
     RenderSettings renderSettings_;
+    SelectionOutline outline_;
 
     int frameIndex_;
     float lastRenderTime_ = 0.0f;
@@ -165,4 +177,6 @@ public:
     // Read every frame by render(), so the UI can edit it directly, like lighting().
     RenderSettings& renderSettings() noexcept { return renderSettings_; }
     const RenderSettings& renderSettings() const noexcept { return renderSettings_; }
+    // Read every frame by render(); set it before rendering.
+    SelectionOutline& outline() noexcept { return outline_; }
 };
