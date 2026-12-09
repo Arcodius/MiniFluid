@@ -3,7 +3,7 @@
 #include "camera.h"
 #include "cuda/cuda_fluid_solver.h"
 #include "profile/profiler.h"
-#include "solids/sdf.h"
+#include "geometry/sdf.h"
 
 #include <algorithm>
 #include <cfloat>

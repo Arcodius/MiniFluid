@@ -138,7 +138,7 @@ void applyPreset(int index) {
     const ScenePreset& preset = gPresets[gPresetIndex];
     solver.parameters() = preset.parameters;
     solver.setEmitters(preset.emitters);
-    solver.setSphereSolids(preset.solids);
+    solver.setSolids(preset.solids);
     solver.reset();
     updateProfilerMetadata();
     SDL_Log("Scene %d: %s", gPresetIndex + 1, preset.name);

@@ -8,7 +8,7 @@ struct ScenePreset {
     const char* name;
     SmokeParameters parameters;
     std::vector<SmokeEmitter> emitters;
-    std::vector<SolidSphere> solids;  // Empty: no obstacle
+    std::vector<Solid> solids;  // Empty: no obstacle
 };
 
 // Built-in smoke scenes for a domain that is 1 world unit wide and deep and 1.5 tall.

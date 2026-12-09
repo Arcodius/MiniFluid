@@ -1,7 +1,7 @@
 #include "cuda_fluid_solver.h"
 
 #include "profile/profiler.h"
-#include "solids/sdf.h"
+#include "geometry/sdf.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1096,6 +1096,8 @@ enum DiagnosticSlot {
 
 } // namespace
 
+#pragma region Solver
+
 CudaFluidSolver::CudaFluidSolver(int nx, int ny, int nz, float h, float rho)
     : macgrid_(nx, ny, nz, h, rho),
       u_next_(nx + 1, ny, nz),
@@ -1468,14 +1470,11 @@ void CudaFluidSolver::step(float dt) {
         PROFILE_GPU(GpuStage::Diagnostics, computeDiagnostics(dt));
     }
 }
+#pragma endregion
 
 #pragma region Solids
 
-void CudaFluidSolver::setSphereSolid(float3 center, float radius) {
-    setSphereSolids({SolidSphere{center, radius}});
-}
-
-void CudaFluidSolver::setSphereSolids(const std::vector<SolidSphere>& spheres) {
+void CudaFluidSolver::setSolids(const std::vector<Solid>& solids) {
     // With no solid, the distance field is "very far from everything" (zero would mean "on the surface").
     constexpr float kFar = 1000.0f;
     Grid3D mask(nx(), ny(), nz(), spacing());
@@ -1486,8 +1485,8 @@ void CudaFluidSolver::setSphereSolids(const std::vector<SolidSphere>& spheres) {
             for (int i = 0; i < nx(); ++i) {
                 float3 p = make_float3((i+0.5f)*h, (j+0.5f)*h, (k+0.5f)*h);
                 float d = kFar;  // Distance to the union: the nearest sphere
-                for (const SolidSphere& sphere : spheres) {
-                    d = std::min(d, SphereSDF{sphere.center, sphere.radius}.phi(p));
+                for (const Solid& solid : solids) {
+                    d = std::min(d, solidPhi(solid, p));
                 }
                 distance(i, j, k) = d;
                 mask(i, j, k) = d < 0.0f ? 1.0f : 0.0f;

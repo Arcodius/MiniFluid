@@ -21,6 +21,7 @@ CMakeUserPresets.json
 build
 out
 .vs
+*.mp4
 # Profiler output (source files under src/profile are tracked)
 profile*.log
 profile_*.csv

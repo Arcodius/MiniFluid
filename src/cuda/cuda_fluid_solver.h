@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fluid_math.h"
+#include "geometry/solid.h"
 #include "grid.h"
 
 #include <cstdint>
@@ -12,7 +13,7 @@ struct SmokeEmitter {
     float radius = 0.08f;
     float thickness = 0.0f;        // Half-height of a disk-shaped emitter; 0 for a sphere
     float3 velocity = make_float3(0.0f, 0.5f, 0.0f);
-    float density = 1.0f;
+    float density = 2.0f;
     float temperature = 1.0f;
     float noiseAmplitude = 0.5f;   // Relative modulation of injected density / temperature
     float velocityJitter = 0.2f;   // Noise-driven velocity perturbation (world units per second)
@@ -27,11 +28,6 @@ struct SmokeEmitter {
     // Scattering color of the injected smoke. The solver only tracks color while some emitter
     // is not white; the renderer then tints the in-scattered light by it.
     float3 color = make_float3(1.0f, 1.0f, 1.0f);
-};
-
-struct SolidSphere {
-    float3 center;
-    float radius;
 };
 
 struct SmokeParameters {
@@ -171,9 +167,8 @@ public:
 
     void step(float dt);
 
-    void setSphereSolid(float3 center, float radius);
-    // Replaces every solid by the union of the given spheres; an empty list removes all solids.
-    void setSphereSolids(const std::vector<SolidSphere>& spheres);
+    // Replaces every solid by the union of the given solids; an empty list removes all solids.
+    void setSolids(const std::vector<Solid>& solids);
 
     // The next step also computes SolverDiagnostics. fetchDiagnostics reads them back
     // (blocking until that step has finished) and returns false if none are pending.

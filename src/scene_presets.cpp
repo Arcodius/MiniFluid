@@ -1,11 +1,15 @@
 #include "scene_presets.h"
 
+#include "geometry/solid.h"
+
 namespace {
 
 constexpr float kPi = 3.14159265358979f;
 
 // The obstacle the original scenes were designed around.
-const SolidSphere kCentralSphere{make_float3(0.5f, 0.75f, 0.5f), 0.25f};
+const Solid kCentralSphere() {
+    return makeCapsule(make_float3(0.5f, 0.75f, 0.5f), 0.25f, 0.15f);
+}
 
 // Smoke colors of the colored scenes
 const float3 kRed = make_float3(1.0f, 0.32f, 0.18f);
@@ -14,7 +18,7 @@ const float3 kGold = make_float3(1.0f, 0.75f, 0.2f);
 const float3 kTeal = make_float3(0.15f, 0.85f, 0.75f);
 
 ScenePreset makePlume() {
-    ScenePreset preset{"Buoyant plume", SmokeParameters{}, {}, {kCentralSphere}};
+    ScenePreset preset{"Buoyant plume", SmokeParameters{}, {}, {kCentralSphere()}};
 
     SmokeEmitter source;
     source.center = make_float3(0.5f, 0.07f, 0.5f);
@@ -30,7 +34,7 @@ ScenePreset makePlume() {
 }
 
 ScenePreset makeCollision() {
-    ScenePreset preset{"Colliding jets", SmokeParameters{}, {}, {kCentralSphere}};
+    ScenePreset preset{"Colliding jets", SmokeParameters{}, {}, {kCentralSphere()}};
     preset.parameters.buoyancyTemperature = 1.8f;
     preset.parameters.vorticity = 3.5f;
     preset.parameters.densityDissipation = 0.12f;
@@ -53,7 +57,7 @@ ScenePreset makeCollision() {
 
 // Short pulses from a thin disk roll up into vortex rings.
 ScenePreset makeRings() {
-    ScenePreset preset{"Smoke rings", SmokeParameters{}, {}, {kCentralSphere}};
+    ScenePreset preset{"Smoke rings", SmokeParameters{}, {}, {kCentralSphere()}};
     preset.parameters.buoyancyTemperature = 0.4f;
     preset.parameters.vorticity = 0.8f;
     preset.parameters.densityDissipation = 0.02f;
@@ -73,7 +77,7 @@ ScenePreset makeRings() {
 }
 
 ScenePreset makeSwirl() {
-    ScenePreset preset{"Wandering source", SmokeParameters{}, {}, {kCentralSphere}};
+    ScenePreset preset{"Wandering source", SmokeParameters{}, {}, {kCentralSphere()}};
     preset.parameters.vorticity = 4.0f;
 
     SmokeEmitter source;
@@ -180,8 +184,8 @@ ScenePreset makeTwinSphereWake() {
     preset.parameters.vorticity = 2.5f;
     preset.parameters.densityDissipation = 0.6f;  // Thin dye, so the spheres and wakes stay visible
     preset.solids = {
-        SolidSphere{make_float3(0.3f, 0.55f, 0.5f), 0.12f},
-        SolidSphere{make_float3(0.7f, 0.55f, 0.5f), 0.12f}};
+        Solid{SolidType::Sphere, make_float3(0.3f, 0.55f, 0.5f), make_float3(0.12f, 0.0f, 0.0f)},
+        Solid{SolidType::Sphere, make_float3(0.7f, 0.55f, 0.5f), make_float3(0.12f, 0.0f, 0.0f)}};
 
     const float3 colors[4] = {kRed, kGold, kTeal, kBlue};
     for (int band = 0; band < 4; ++band) {
